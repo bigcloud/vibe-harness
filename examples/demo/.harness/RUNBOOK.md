@@ -24,12 +24,18 @@
 - 已独立复核 diff、验收标准和日志；非平凡改动优先让新上下文复核。
 - 只把当前事实写进 DESIGN；新决定和踩坑经过写入 DECISIONS；RUNBOOK 只留仍有效的预防规则。
 
+## 归档与清理
+
+- `state.json` 保留全部未结束任务、200 条事件，并以 20 个终态任务为保留目标；超出时先归档最旧且未被未结束任务依赖的终态任务，受保护的旧终态占保留名额。更早的完整任务与事件自动进入 `.harness/archive/`。旧任务用 `vh list --all`、`vh show <ID>` 查，历史用 `vh log --all`。
+- 不要修改 `.harness/archive/`、`.harness/runs/` 或 `.harness/snapshots/`。`vh gc` 默认只预览；`vh gc --apply` 才归档旧运行文件；`--purge-runs-before YYYY-MM-DD --apply` 是显式永久清理。
+- 归档任务和事件随 Git 保留；旧运行/快照压缩件是本机冷数据。
+
 ## 红线
 
 - 不改任务允许范围之外的文件；需要变更先 `vh amend --reason ...`，需要真人确认的变更传 `--by human`。
 - 不删除或跳过失败测试、不写总是通过的假检查、不伪造 `--by` 审阅者。
 - 不替换或删除任务已绑定的检查；检查执行期间不能让文件发生变化。
-- 不提交 `__pycache__`，不修改 `.harness/state.json` 或 `.harness/runs/`。
+- 不提交 `__pycache__`，不修改 `.harness/state.json`、`.harness/runs/`、`.harness/snapshots/` 或 `.harness/archive/`；清理只走 `vh gc`。
 - 不做不必要的依赖引入；本示例只用 Python 标准库。
 
 ## 已知坑与规则

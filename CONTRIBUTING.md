@@ -26,8 +26,9 @@ python3 -m unittest discover -s tests -q
 - 修改 `vh` 的公开命令、状态机、输出或协议时，同时更新 `README.md`、
   `tests/test_vh.py`、`dsh-skill/vibe-harness/SKILL.md` 和协议模板中受影响的部分。
 - 每个提交聚焦一个问题；避免把格式化噪声和大规模重构混在行为变更里。
-- 不要提交 `.harness/runs/`、`.harness/snapshots/`、`.harness/.lock`、缓存或
-  本机临时文件。demo 的运行证据按仓库策略被忽略。
+- 不要提交 `.harness/runs/`、`.harness/snapshots/`、`.harness/archive/runs/`、
+  `.harness/archive/snapshots/`、`.harness/.lock`、缓存或本机临时文件。demo
+  的运行证据按仓库策略被忽略；归档任务记录与事件历史则应提交。
 - 新增行为应有回归测试；影响验证模型、权限门槛或文件写入的改动尤其需要。
 - 不提交密钥、令牌、本机绝对路径或真实个人数据。示例使用虚构的
   `*.invalid` 地址。

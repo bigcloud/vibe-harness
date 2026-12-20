@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import fnmatch
+import gzip
 import hashlib
 import json
 import os
@@ -20,14 +21,15 @@ import shutil
 import subprocess
 import sys
 import time
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 
-TOOL_VERSION = "0.3.0"
-PROTOCOL_VERSION = 3
-STATE_SCHEMA = 2
+TOOL_VERSION = "0.4.0"
+PROTOCOL_VERSION = 4
+STATE_SCHEMA = 3
 HARNESS = ".harness"
 CONFIG = "config.json"
 STATE = "state.json"
@@ -37,10 +39,20 @@ RUNBOOK = "RUNBOOK.md"
 PROTOCOL = "AGENT_PROTOCOL.md"
 DECISIONS = "DECISIONS.md"
 SCOPE_DOCS = (PROTOCOL, DESIGN, RUNBOOK, DECISIONS)
+ARCHIVE = "archive"
+ARCHIVE_TASKS = "tasks"
+ARCHIVE_HISTORY = "history"
+ARCHIVE_RUNS = "runs"
+ARCHIVE_SNAPSHOTS = "snapshots"
 # These are "read every round" documents.  DECISIONS.md is a reference archive
 # and is intentionally not part of this budget.
 DOC_BUDGETS = {DESIGN: 8000, RUNBOOK: 6000}
 TASKS_RECENT_DONE = 10
+# Retention defaults.  The hot state keeps a bounded working set; full task
+# records and event history move to the on-demand archive.
+HOT_TERMINAL_TASKS = 20
+HOT_HISTORY_EVENTS = 200
+KEEP_RUNS_PER_TASK = 20
 MAX_CHECK_OUTPUT = 8_000_000
 
 STATUS_LABELS = {
@@ -53,6 +65,7 @@ STATUS_LABELS = {
     "cancelled": "已取消",
 }
 STATUS_ORDER = {"doing": 0, "review": 1, "planned": 2, "todo": 3, "blocked": 4, "done": 5, "cancelled": 6}
+TERMINAL_STATUSES = ("done", "cancelled")
 
 PRUNE_DIRS = {
     ".git",
@@ -158,6 +171,163 @@ def read_json(path: Path) -> Any:
         raise VHError(f"无法读取 {path}：{exc}") from exc
 
 
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def archive_path(root: Path, *parts: str) -> Path:
+    return hpath(root, ARCHIVE).joinpath(*parts)
+
+
+def gzip_bytes(data: bytes) -> bytes:
+    return gzip.compress(data, mtime=0)
+
+
+def read_gzip(path: Path) -> bytes:
+    try:
+        return gzip.decompress(path.read_bytes())
+    except (OSError, EOFError, zlib.error) as exc:
+        raise VHError(f"无法读取压缩归档 {path}：{exc}") from exc
+
+
+def validate_gzip_archive(path: Path, *, snapshot: bool = False) -> None:
+    data = read_gzip(path)
+    if not snapshot:
+        return
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise VHError(f"快照压缩归档不是有效 JSON：{path}：{exc}") from exc
+    if not isinstance(value, dict):
+        raise VHError(f"快照压缩归档不是 JSON 对象：{path}")
+
+
+def archive_file_gzip(source: Path, destination: Path, *, unlink_source: bool = True) -> bool:
+    """Copy one runtime file into a gzip archive, idempotently."""
+    data = source.read_bytes()
+    if destination.exists():
+        if read_gzip(destination) != data:
+            raise VHError(f"归档目标已存在且内容不同：{destination}")
+    else:
+        atomic_write_bytes(destination, gzip_bytes(data))
+    if unlink_source:
+        source.unlink()
+    return True
+
+
+def new_event_id() -> str:
+    return f"h-{secrets.token_hex(8)}"
+
+
+def event_id(entry: dict[str, Any]) -> str:
+    raw = entry.get("id")
+    if isinstance(raw, str) and raw:
+        return raw
+    payload = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return "legacy-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def history_archive_path(root: Path, entry: dict[str, Any]) -> Path:
+    at = str(entry.get("at") or "")
+    month = at[:7] if re.fullmatch(r"\d{4}-\d{2}", at[:7]) else "unknown"
+    return archive_path(root, ARCHIVE_HISTORY, f"{month}.jsonl")
+
+
+def append_history_archive(root: Path, entries: list[dict[str, Any]]) -> int:
+    groups: dict[Path, list[dict[str, Any]]] = {}
+    for entry in entries:
+        groups.setdefault(history_archive_path(root, entry), []).append(entry)
+    appended = 0
+    for path, items in groups.items():
+        existing_text = path.read_text(encoding="utf-8") if path.is_file() else ""
+        existing_ids: set[str] = set()
+        for line in existing_text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError as exc:
+                raise VHError(f"历史归档损坏：{path}：{exc}") from exc
+            if not isinstance(record, dict):
+                raise VHError(f"历史归档损坏：{path} 含非对象记录。")
+            existing_ids.add(event_id(record))
+        new_lines: list[str] = []
+        for entry in items:
+            eid = str(entry.get("id") or event_id(entry))
+            if eid in existing_ids:
+                continue
+            existing_ids.add(eid)
+            new_lines.append(json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
+        if not new_lines:
+            continue
+        updated = existing_text.rstrip("\n")
+        if updated:
+            updated += "\n"
+        updated += "\n".join(new_lines) + "\n"
+        atomic_write(path, updated)
+        appended += len(new_lines)
+    return appended
+
+
+def read_archived_history(root: Path) -> list[dict[str, Any]]:
+    directory = archive_path(root, ARCHIVE_HISTORY)
+    if not directory.is_dir():
+        return []
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for path in sorted(directory.glob("*.jsonl")):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError as exc:
+                raise VHError(f"历史归档损坏：{path}:{number}：{exc}") from exc
+            if not isinstance(record, dict):
+                raise VHError(f"历史归档损坏：{path}:{number} 不是对象。")
+            if not isinstance(record.get("at"), str) or not record["at"].strip():
+                raise VHError(f"历史归档损坏：{path}:{number} 缺少 at。")
+            if not isinstance(record.get("event"), str) or not record["event"].strip():
+                raise VHError(f"历史归档损坏：{path}:{number} 缺少 event。")
+            eid = event_id(record)
+            if eid in seen:
+                raise VHError(f"历史归档损坏：{path}:{number} 重复事件 id {eid}。")
+            seen.add(eid)
+            entries.append(record)
+    return entries
+
+
+def spill_history(root: Path, state: dict[str, Any]) -> int:
+    history = state.get("history", [])
+    if not isinstance(history, list) or len(history) <= HOT_HISTORY_EVENTS:
+        return 0
+    old = history[:-HOT_HISTORY_EVENTS]
+    for entry in old:
+        if not isinstance(entry, dict):
+            raise VHError("state.json 的 history 含非对象记录，拒绝归档以免丢失数据。")
+        entry.setdefault("id", event_id(entry))
+    append_history_archive(root, old)
+    state["history"] = history[-HOT_HISTORY_EVENTS:]
+    return len(old)
+
+
+def combined_history(root: Path, state: dict[str, Any]) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in [*read_archived_history(root), *state.get("history", [])]:
+        if not isinstance(entry, dict):
+            continue
+        eid = event_id(entry)
+        if eid in seen:
+            continue
+        seen.add(eid)
+        entries.append(entry)
+    return entries
+
+
 def find_root(start: Path) -> Path | None:
     start = start.expanduser().resolve()
     if start.is_file():
@@ -194,11 +364,27 @@ def load_state(root: Path) -> dict[str, Any]:
     if not isinstance(state, dict) or not isinstance(state.get("tasks"), list):
         raise VHError(f"{hpath(root, STATE)} 损坏：缺少 tasks 列表。")
     schema = state.get("schema", 1)
-    if schema not in (1, STATE_SCHEMA):
+    if not isinstance(schema, int) or schema < 1 or schema > STATE_SCHEMA:
         raise VHError(f"不支持的 state schema：{schema!r}")
     if schema < STATE_SCHEMA:
         migrate_state(state)
+        # Read-only commands may inspect the migrated view, but persisting it
+        # also requires `vh init` to refresh config/protocol/agent entrypoints.
+        state["_loaded_old_schema"] = schema
     return state
+
+
+OLD_SCHEMA_WRITE_MESSAGE = (
+    "state.json 仍是旧 schema；写入前请先运行 `vh init`，"
+    "同时同步 config、协议和 Agent 入口后再自动迁移。"
+)
+
+
+def require_current_state_for_write(root: Path) -> None:
+    """Reject an old state before config, snapshots, runs, or gc are touched."""
+    state = load_state(root)
+    if state.get("_loaded_old_schema") is not None:
+        raise VHError(OLD_SCHEMA_WRITE_MESSAGE)
 
 
 def new_acceptance_item(text: str, manual: bool, item_id: str) -> dict[str, Any]:
@@ -247,7 +433,7 @@ def normalize_acceptance(raw_items: list[Any], task_done: bool = False) -> list[
 
 
 def migrate_state(state: dict[str, Any]) -> None:
-    """Upgrade schema 1 state in memory.  The next save persists schema 2."""
+    """Upgrade older state in memory.  The next save persists the current schema."""
     for task in state["tasks"]:
         task["acceptance"] = normalize_acceptance(
             task.get("acceptance", []), task.get("status") == "done"
@@ -255,6 +441,10 @@ def migrate_state(state: dict[str, Any]) -> None:
         task.setdefault("amendments", [])
         task.setdefault("submitted_digest", None)
         task.setdefault("reviewed_digest", None)
+    history = state.setdefault("history", [])
+    for index, entry in enumerate(history):
+        if isinstance(entry, dict):
+            entry.setdefault("id", f"legacy-{index}-{event_id(entry)[:12]}")
     state["schema"] = STATE_SCHEMA
 
 
@@ -371,14 +561,33 @@ def check_contract_problem(current_checks: list[Any], contract: list[Any] | None
 
 
 def save_state(root: Path, state: dict[str, Any]) -> None:
+    if state.get("_loaded_old_schema") is not None:
+        raise VHError(OLD_SCHEMA_WRITE_MESSAGE)
+    spill_history(root, state)
+    staged_snapshots = stage_terminal_snapshots(root, state)
+    archive_excess_tasks(root, state)
     state["updated_at"] = now_iso()
     write_json(hpath(root, STATE), state)
     atomic_write(hpath(root, TASKS), render_tasks(state))
+    # Only remove the hot snapshot after the state commit succeeds.  If the
+    # state write fails, the task may still be review/doing and needs it.
+    for source in staged_snapshots:
+        try:
+            source.unlink()
+        except OSError:
+            # A leftover hot copy is harmless and the next save retries it.
+            pass
 
 
 def add_history(state: dict[str, Any], event: str, task: str | None = None, detail: str = "") -> None:
     state.setdefault("history", []).append(
-        {"at": now_iso(), "event": event, "task": task, "detail": detail[:800]}
+        {
+            "id": new_event_id(),
+            "at": now_iso(),
+            "event": event,
+            "task": task,
+            "detail": detail[:800],
+        }
     )
 
 
@@ -387,7 +596,7 @@ def get_task(state: dict[str, Any], raw_id: str) -> dict[str, Any]:
     for task in state["tasks"]:
         if task["id"] == tid:
             return task
-    raise VHError(f"找不到任务 {tid}。运行 `vh list` 查看任务。")
+    raise VHError(f"找不到热任务 {tid}。运行 `vh list --all` 查看热任务与归档任务；归档任务用 `vh show {tid}` 只读查看。")
 
 
 def normalize_task_id(raw_id: str) -> str:
@@ -406,13 +615,253 @@ def task_by_id(state: dict[str, Any], tid: str) -> dict[str, Any] | None:
     return None
 
 
-def dep_satisfied(state: dict[str, Any], dep: str) -> bool:
-    task = task_by_id(state, normalize_task_id(dep))
+def archived_task_path(root: Path, tid: str) -> Path:
+    return archive_path(root, ARCHIVE_TASKS, f"{tid}.json")
+
+
+def validate_archived_task_record(record: Any, path: Path) -> dict[str, Any]:
+    """Reject task archives that would make list/show/doctor lie or crash."""
+
+    def fail(message: str) -> None:
+        raise VHError(f"任务归档损坏（{message}）：{path}")
+
+    if not isinstance(record, dict):
+        fail("记录不是 JSON 对象")
+    if record.get("archive_schema") != 1:
+        fail("archive_schema 不是 1")
+    if not isinstance(record.get("archived_at"), str) or not record["archived_at"].strip():
+        fail("缺少 archived_at")
+    if "tool_version" in record and not isinstance(record["tool_version"], str):
+        fail("tool_version 不是字符串")
+    task = record.get("task")
+    if not isinstance(task, dict):
+        fail("缺少 task 对象")
+    if task.get("id") != path.stem:
+        fail("任务 ID 与文件名不匹配")
+    if task.get("status") not in TERMINAL_STATUSES:
+        fail("任务不是终态")
+    if not isinstance(task.get("title"), str) or not task["title"].strip():
+        fail("缺少 title")
+    for field in ("allowed_paths", "depends_on"):
+        value = task.get(field)
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            fail(f"{field} 不是字符串列表")
+    acceptance = task.get("acceptance")
+    if not isinstance(acceptance, list):
+        fail("acceptance 不是列表")
+    for item in acceptance:
+        if not isinstance(item, dict):
+            fail("验收项不是对象")
+        if not isinstance(item.get("id"), str) or not item["id"].strip():
+            fail("验收项缺少 id")
+        if not isinstance(item.get("text"), str) or not item["text"].strip():
+            fail("验收项缺少 text")
+        if not isinstance(item.get("manual"), bool):
+            fail("验收项 manual 不是布尔值")
+        if item.get("status") not in ("pending", "satisfied"):
+            fail("验收项 status 非法")
+        if task.get("status") == "done" and item.get("status") != "satisfied":
+            fail("已完成任务仍有未满足的验收项")
+    for field in ("reviews", "amendments"):
+        value = task.get(field, [])
+        if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+            fail(f"{field} 不是对象列表")
+    for review in task.get("reviews", []):
+        for field in ("at", "result", "by", "note"):
+            if not isinstance(review.get(field), str):
+                fail(f"review.{field} 不是字符串")
+    for amendment in task.get("amendments", []):
+        fields = amendment.get("fields", [])
+        if not isinstance(fields, list) or any(not isinstance(item, str) for item in fields):
+            fail("amendment.fields 不是字符串列表")
+    last_verify = task.get("last_verify")
+    if last_verify is not None:
+        if not isinstance(last_verify, dict):
+            fail("last_verify 不是对象")
+        checks = last_verify.get("checks", [])
+        if not isinstance(checks, list) or any(not isinstance(item, dict) for item in checks):
+            fail("last_verify.checks 不是对象列表")
+        changed = last_verify.get("changed_files", [])
+        if not isinstance(changed, list) or any(not isinstance(item, str) for item in changed):
+            fail("last_verify.changed_files 不是字符串列表")
+    check_contract = task.get("check_contract")
+    if check_contract is not None:
+        if not isinstance(check_contract, list) or any(not isinstance(item, dict) for item in check_contract):
+            fail("check_contract 不是对象列表")
+    for field in ("priority", "risk"):
+        if field in task and not isinstance(task[field], str):
+            fail(f"{field} 不是字符串")
+    return task
+
+
+def read_archived_task_record(root: Path, raw_id: str) -> dict[str, Any] | None:
+    tid = normalize_task_id(raw_id)
+    path = archived_task_path(root, tid)
+    if not path.is_file():
+        return None
+    record = read_json(path)
+    validate_archived_task_record(record, path)
+    return record
+
+
+def archived_task_by_id(root: Path, raw_id: str) -> dict[str, Any] | None:
+    record = read_archived_task_record(root, raw_id)
+    return record["task"] if record else None
+
+
+def max_task_number(root: Path, state: dict[str, Any]) -> int:
+    maximum = 0
+    ids = [task.get("id") for task in state.get("tasks", [])]
+    archived_dir = archive_path(root, ARCHIVE_TASKS)
+    if archived_dir.is_dir():
+        ids.extend(path.stem for path in archived_dir.glob("*.json"))
+    for tid in ids:
+        match = re.fullmatch(r"T-(\d+)", str(tid))
+        if match:
+            maximum = max(maximum, int(match.group(1)))
+    return maximum
+
+
+def allocate_task_id(root: Path, state: dict[str, Any]) -> str:
+    try:
+        candidate = int(state.get("next_id", 1))
+    except (TypeError, ValueError):
+        candidate = 1
+    candidate = max(candidate, max_task_number(root, state) + 1)
+    state["next_id"] = candidate + 1
+    return f"T-{candidate:03d}"
+
+
+def task_with_record(
+    root: Path, state: dict[str, Any], raw_id: str
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    tid = normalize_task_id(raw_id)
+    task = task_by_id(state, tid)
+    if task is not None:
+        return task, None
+    record = read_archived_task_record(root, tid)
+    if record is not None:
+        return record["task"], record
+    raise VHError(f"找不到任务 {tid}。运行 `vh list --all` 查看任务。")
+
+
+def dep_satisfied(root: Path, state: dict[str, Any], dep: str) -> bool:
+    tid = normalize_task_id(dep)
+    task = task_by_id(state, tid)
+    if task is None:
+        task = archived_task_by_id(root, tid)
     return bool(task and task.get("status") == "done")
 
 
-def task_dependencies_done(state: dict[str, Any], task: dict[str, Any]) -> bool:
-    return all(dep_satisfied(state, dep) for dep in task.get("depends_on", []))
+def task_dependencies_done(root: Path, state: dict[str, Any], task: dict[str, Any]) -> bool:
+    return all(dep_satisfied(root, state, dep) for dep in task.get("depends_on", []))
+
+
+def terminal_task_time(task: dict[str, Any]) -> str:
+    return str(
+        task.get("completed_at")
+        or task.get("cancelled_at")
+        or task.get("updated_at")
+        or task.get("created_at")
+        or ""
+    )
+
+
+def archive_task_candidates(state: dict[str, Any]) -> list[dict[str, Any]]:
+    terminals = [
+        (index, task)
+        for index, task in enumerate(state["tasks"])
+        if task.get("status") in TERMINAL_STATUSES
+    ]
+    excess = len(terminals) - HOT_TERMINAL_TASKS
+    if excess <= 0:
+        return []
+    protected: set[str] = set()
+    for task in state["tasks"]:
+        if task.get("status") not in TERMINAL_STATUSES:
+            protected.update(str(dep) for dep in task.get("depends_on", []))
+    ordered = sorted(terminals, key=lambda pair: (terminal_task_time(pair[1]), pair[0]))
+    selected: list[dict[str, Any]] = []
+    for _, task in ordered:
+        if len(selected) >= excess:
+            break
+        if task.get("id") in protected:
+            continue
+        selected.append(task)
+    return selected
+
+
+def archive_task_file(root: Path, task: dict[str, Any]) -> Path:
+    path = archived_task_path(root, task["id"])
+    if path.is_file():
+        existing = read_json(path)
+        if isinstance(existing, dict) and existing.get("task") == task:
+            return path
+        raise VHError(
+            f"任务归档冲突：{path} 已存在但内容不同。请先运行 `vh doctor` 检查归档。"
+        )
+    write_json(
+        path,
+        {
+            "archive_schema": 1,
+            "archived_at": now_iso(),
+            "tool_version": TOOL_VERSION,
+            "task": task,
+        },
+    )
+    return path
+
+
+def archive_excess_tasks(root: Path, state: dict[str, Any]) -> list[str]:
+    candidates = archive_task_candidates(state)
+    if not candidates:
+        return []
+    for task in candidates:
+        archive_task_file(root, task)
+    archived_ids = {task["id"] for task in candidates}
+    state["tasks"] = [task for task in state["tasks"] if task.get("id") not in archived_ids]
+    return sorted(archived_ids)
+
+
+def list_archived_tasks(root: Path) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    directory = archive_path(root, ARCHIVE_TASKS)
+    if not directory.is_dir():
+        return []
+    result: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for path in sorted(directory.glob("*.json")):
+        record = read_json(path)
+        task = validate_archived_task_record(record, path)
+        result.append((task, record))
+    return result
+
+
+def count_archived_tasks(root: Path) -> int:
+    directory = archive_path(root, ARCHIVE_TASKS)
+    return len(list(directory.glob("*.json"))) if directory.is_dir() else 0
+
+
+def terminal_snapshot_files(root: Path, state: dict[str, Any]) -> list[tuple[Path, str]]:
+    directory = hpath(root, "snapshots")
+    if not directory.is_dir():
+        return []
+    result: list[tuple[Path, str]] = []
+    for path in sorted(directory.glob("*.json")):
+        tid = path.stem
+        task = task_by_id(state, tid)
+        if task is None:
+            task = archived_task_by_id(root, tid)
+        if task is not None and task.get("status") in TERMINAL_STATUSES:
+            result.append((path, tid))
+    return result
+
+
+def stage_terminal_snapshots(root: Path, state: dict[str, Any]) -> list[Path]:
+    staged: list[Path] = []
+    for source, _ in terminal_snapshot_files(root, state):
+        destination = archive_path(root, ARCHIVE_SNAPSHOTS, source.name + ".gz")
+        archive_file_gzip(source, destination, unlink_source=False)
+        staged.append(source)
+    return staged
 
 
 def short(text: str, n: int = 140) -> str:
@@ -514,6 +963,21 @@ def snapshot_project(root: Path) -> dict[str, str]:
                 result[rel] = h.hexdigest()
         except OSError:
             result[rel] = "unreadable"
+    decisions_dir = hpath(root, "decisions")
+    if decisions_dir.is_dir():
+        for path in sorted(decisions_dir.rglob("*.md")):
+            rel = path.relative_to(root).as_posix()
+            try:
+                if path.is_symlink():
+                    result[rel] = "symlink:" + os.readlink(path)
+                elif path.is_file():
+                    h = hashlib.sha256()
+                    with path.open("rb") as fh:
+                        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                            h.update(chunk)
+                    result[rel] = h.hexdigest()
+            except OSError:
+                result[rel] = "unreadable"
     return result
 
 
@@ -600,14 +1064,17 @@ def next_action(root: Path, state: dict[str, Any], config: dict[str, Any]) -> st
                 )
             return f"完成复核后运行 `vh review {tid} --pass --note '复核结论'`（或 --request-changes）。"
         return f"检查任务 {tid} 的状态。"
-    planned = [t for t in state["tasks"] if t["status"] == "planned" and task_dependencies_done(state, t)]
+    planned = [
+        t for t in state["tasks"]
+        if t["status"] == "planned" and task_dependencies_done(root, state, t)
+    ]
     planned.sort(key=lambda t: (t.get("priority", "P1"), t["id"]))
     if planned:
         tid = planned[0]["id"]
         return f"启动已规划任务：`vh start {tid}`。"
     ready = [
         t for t in state["tasks"]
-        if t["status"] == "todo" and task_dependencies_done(state, t)
+        if t["status"] == "todo" and task_dependencies_done(root, state, t)
     ]
     ready.sort(key=lambda t: (t.get("priority", "P1"), t["id"]))
     if ready:
@@ -677,7 +1144,7 @@ def render_tasks(state: dict[str, Any]) -> str:
     lines = [
         "# Vibe Harness Tasks",
         "",
-        "> 由 `vh` 自动生成，不要手改。先读 `.harness/AGENT_PROTOCOL.md`；用 `vh add / plan / start / verify / submit / review` 操作。旧的完成任务只保留最近摘要，完整记录用 `vh show <id>` 或 `vh list`。",
+        "> 由 `vh` 自动生成，不要手改。先读 `.harness/AGENT_PROTOCOL.md`；用 `vh add / plan / start / verify / submit / review` 操作。旧的完成任务只保留最近摘要，完整记录用 `vh show <id>` 或 `vh list --all`（含归档）。",
         "",
     ]
     active_id = state.get("active_id")
@@ -722,7 +1189,7 @@ def render_tasks(state: dict[str, Any]) -> str:
             tasks = tasks[-TASKS_RECENT_DONE:]
         heading = STATUS_LABELS.get(status, status)
         if omitted:
-            heading += f"（仅最近 {TASKS_RECENT_DONE} 个；更早的 {omitted} 个用 `vh list` / `vh show` 查看）"
+            heading += f"（仅最近 {TASKS_RECENT_DONE} 个；更早的 {omitted} 个或已归档任务用 `vh list --all` / `vh show` 查看）"
         lines.append(f"## {heading}")
         lines.append("")
         for t in tasks:
@@ -756,18 +1223,52 @@ def print_task_line(task: dict[str, Any], active_id: str | None = None) -> None:
     )
 
 
-def print_all_tasks(root: Path, state: dict[str, Any], include_done: bool = True, json_mode: bool = False) -> None:
+def print_all_tasks(
+    root: Path,
+    state: dict[str, Any],
+    include_done: bool = True,
+    json_mode: bool = False,
+    include_archived: bool = False,
+) -> None:
+    archived = list_archived_tasks(root) if include_archived else []
     if json_mode:
-        print(json.dumps(state["tasks"] if include_done else [t for t in state["tasks"] if t["status"] != "done"], ensure_ascii=False, indent=2))
+        records: list[dict[str, Any]] = []
+        for task in state["tasks"]:
+            if include_done or task["status"] != "done":
+                records.append(task)
+        for task, record in archived:
+            if include_done or task["status"] != "done":
+                item = dict(task)
+                item["_archive"] = {
+                    "archived_at": record.get("archived_at"),
+                    "path": f"{HARNESS}/{ARCHIVE}/{ARCHIVE_TASKS}/{task['id']}.json",
+                }
+                records.append(item)
+        print(json.dumps(records, ensure_ascii=False, indent=2))
         return
     tasks = state["tasks"]
     shown = tasks if include_done else [t for t in tasks if t["status"] != "done"]
-    if not shown:
+    archived_shown = [
+        (task, record) for task, record in archived
+        if include_done or task["status"] != "done"
+    ]
+    if not shown and not archived_shown:
         print("（还没有任务）")
         return
-    print("标记 * 为当前任务。")
-    for task in sorted(shown, key=lambda t: (STATUS_ORDER.get(t["status"], 9), t["id"])):
-        print_task_line(task, state.get("active_id"))
+    if shown:
+        print("标记 * 为当前任务。")
+        for task in sorted(shown, key=lambda t: (STATUS_ORDER.get(t["status"], 9), t["id"])):
+            print_task_line(task, state.get("active_id"))
+    if archived_shown:
+        if shown:
+            print()
+        print("归档任务（只读，`vh show <ID>` 可读完整记录）：")
+        for task, record in sorted(archived_shown, key=lambda pair: pair[0]["id"]):
+            label = STATUS_LABELS.get(task.get("status", ""), task.get("status", "?"))
+            print(
+                f"  {task['id']}  {label:6} {task.get('priority', 'P1'):2} "
+                f"{task['title']}  · 归档于 {record.get('archived_at', '')}"
+            )
 
 
 def print_verify_summary(task: dict[str, Any]) -> None:
@@ -794,10 +1295,24 @@ def check_descriptions(config: dict[str, Any]) -> list[str]:
     return result
 
 
+def doc_budget_warnings(root: Path) -> list[str]:
+    warnings: list[str] = []
+    for filename, budget in DOC_BUDGETS.items():
+        doc = hpath(root, filename)
+        if doc.is_file():
+            size = len(doc.read_text(encoding="utf-8", errors="replace"))
+            if size > budget:
+                warnings.append(
+                    f"{HARNESS}/{filename} 已有 {size} 字符（建议 <= {budget}）；"
+                    "当前事实留在 DESIGN，历史决策移到 DECISIONS，操作细节移出常读文档。"
+                )
+    return warnings
+
+
 def ensure_gitignore(root: Path) -> None:
     path = hpath(root, ".gitignore")
     existing = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []
-    desired = ["runs/", "snapshots/", "*.tmp", ".lock"]
+    desired = ["runs/", "snapshots/", "archive/runs/", "archive/snapshots/", "*.tmp", ".lock"]
     missing = [line for line in desired if line not in existing]
     if missing:
         atomic_write(path, "\n".join(existing + missing) + "\n")
@@ -807,6 +1322,13 @@ def init_existing(root: Path) -> int:
     protocol_status = ensure_protocol(root)
     if install_agent_block(root):
         print("已同步 AGENTS.md 接入块。")
+    synced_adapters = []
+    for name in ADAPTERS:
+        if adapter_installed(root, name):
+            if install_adapter(root, name) != "unchanged":
+                synced_adapters.append(name)
+    if synced_adapters:
+        print(f"已同步已有适配器：{', '.join(synced_adapters)}")
     if protocol_status != "unchanged":
         verb = "创建" if protocol_status == "created" else "更新"
         print(f"已{verb}通用 Agent 协议：{HARNESS}/{PROTOCOL}")
@@ -832,6 +1354,7 @@ def init_existing(root: Path) -> int:
     if config_changed:
         write_json(hpath(root, CONFIG), config)
     state = load_state(root)
+    state.pop("_loaded_old_schema", None)
     save_state(root, state)
     print(f"Harness 已存在于：{root}")
     print("下一步：在该目录运行 `vh status`。")
@@ -858,7 +1381,15 @@ def init_new(root: Path, args: argparse.Namespace) -> int:
         "next_id": 1,
         "active_id": None,
         "tasks": [],
-        "history": [{"at": ts, "event": "init", "task": None, "detail": f"initialized {name}"}],
+        "history": [
+            {
+                "id": new_event_id(),
+                "at": ts,
+                "event": "init",
+                "task": None,
+                "detail": f"initialized {name}",
+            }
+        ],
         "updated_at": ts,
     }
     write_json(hpath(root, CONFIG), config)
@@ -909,6 +1440,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     active_id = state.get("active_id")
     active = task_by_id(state, active_id) if active_id else None
     checks = config.get("checks", [])
+    doc_warnings = doc_budget_warnings(root)
+    archived_count = count_archived_tasks(root)
     if args.json:
         payload = {
             "root": str(root),
@@ -916,6 +1449,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             "active": active,
             "checks": checks,
             "tasks": state["tasks"],
+            "archived_tasks": archived_count,
+            "warnings": doc_warnings,
             "next": next_action(root, state, config),
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -945,9 +1480,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         counts[t["status"]] = counts.get(t["status"], 0) + 1
     if counts:
         print("任务统计：" + "  ".join(f"{STATUS_LABELS.get(k, k)} {v}" for k, v in sorted(counts.items(), key=lambda kv: STATUS_ORDER.get(kv[0], 9))))
+    if archived_count:
+        print(f"另有归档任务 {archived_count} 个（`vh list --all` 查看，`vh show <ID>` 读取详情）。")
     print()
     print("下一步：")
     print(f"  {next_action(root, state, config)}")
+    for warning in doc_warnings:
+        print("WARN: " + warning)
     return 0
 
 
@@ -981,12 +1520,11 @@ def cmd_add(args: argparse.Namespace) -> int:
     deps = []
     for raw in args.depends:
         dep = normalize_task_id(raw)
-        if task_by_id(state, dep) is None:
+        if task_by_id(state, dep) is None and archived_task_by_id(root, dep) is None:
             raise VHError(f"依赖任务不存在：{raw}")
         if dep not in deps:
             deps.append(dep)
-    tid = f"T-{state['next_id']:03d}"
-    state["next_id"] += 1
+    tid = allocate_task_id(root, state)
     ts = now_iso()
     task = {
         "id": tid,
@@ -1056,7 +1594,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         raise VHError(
             f"{task['id']} 状态为 {task['status']}，只有 planned（已规划）才能启动。先运行 `vh plan {task['id']} ...`。"
         )
-    missing = [d for d in task.get("depends_on", []) if not dep_satisfied(state, d)]
+    missing = [d for d in task.get("depends_on", []) if not dep_satisfied(root, state, d)]
     if missing:
         raise VHError(f"依赖尚未完成：{', '.join(missing)}。先完成依赖任务。")
     checks = normalize_checks(config.get("checks", []))
@@ -1090,6 +1628,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     save_state(root, state)
     print(f"已启动 {task['id']}。基线快照：{len(snapshot)} 个文件。")
     print(f"绑定检查：{', '.join(check['name'] for check in checks)}（任务期间可以追加，不能替换或删除）。")
+    for warning in doc_budget_warnings(root):
+        print("WARN: " + warning)
     print(f"现在按方案修改；完成后：vh verify {task['id']}")
     return 0
 
@@ -1594,7 +2134,7 @@ def cmd_amend(args: argparse.Namespace) -> int:
             dep = normalize_task_id(raw)
             if dep == task["id"]:
                 raise VHError("任务不能依赖自己。")
-            if task_by_id(state, dep) is None:
+            if task_by_id(state, dep) is None and archived_task_by_id(root, dep) is None:
                 raise VHError(f"依赖任务不存在：{raw}")
             if dep not in deps:
                 deps.append(dep)
@@ -1754,17 +2294,177 @@ def cmd_check(args: argparse.Namespace) -> int:
     raise VHError("未知 check 子命令。")
 
 
+RUN_FILE_RE = re.compile(
+    r"^(?P<task>T-\d+)-(?P<date>\d{8})-(?P<time>\d{6})-(?P<nonce>[0-9a-z]+)"
+    r"\.(?P<kind>json|log)(?:\.gz)?$"
+)
+
+
+def run_file_info(path: Path) -> dict[str, str] | None:
+    match = RUN_FILE_RE.match(path.name)
+    if not match:
+        return None
+    return {
+        "task": match.group("task"),
+        "date": match.group("date"),
+        "run_id": f"{match.group('task')}-{match.group('date')}-{match.group('time')}-{match.group('nonce')}",
+    }
+
+
+def list_run_files(root: Path, include_archive: bool = False) -> list[Path]:
+    directories = [hpath(root, "runs")]
+    if include_archive:
+        directories.append(archive_path(root, ARCHIVE_RUNS))
+    files: list[Path] = []
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob("*")):
+            if path.is_file() and run_file_info(path) is not None:
+                files.append(path)
+    return files
+
+
+def run_archive_candidates(root: Path) -> list[Path]:
+    grouped: dict[str, dict[str, list[Path]]] = {}
+    for path in list_run_files(root):
+        info = run_file_info(path)
+        if info is None:
+            continue
+        grouped.setdefault(info["task"], {}).setdefault(info["run_id"], []).append(path)
+    candidates: list[Path] = []
+    for runs in grouped.values():
+        ordered = sorted(runs, reverse=True)
+        for run_id in ordered[KEEP_RUNS_PER_TASK:]:
+            candidates.extend(sorted(runs[run_id]))
+    return sorted(candidates)
+
+
+def archive_run_file(root: Path, source: Path) -> Path:
+    info = run_file_info(source)
+    if info is None:
+        raise VHError(f"无法识别运行记录文件名：{source.name}")
+    destination = archive_path(root, ARCHIVE_RUNS, info["task"], source.name + ".gz")
+    archive_file_gzip(source, destination)
+    return destination
+
+
+def purgeable_run_files(root: Path, before: _dt.date) -> list[Path]:
+    files: list[Path] = []
+    for path in list_run_files(root, include_archive=True):
+        info = run_file_info(path)
+        if info is None:
+            continue
+        try:
+            day = _dt.datetime.strptime(info["date"], "%Y%m%d").date()
+        except ValueError:
+            continue
+        if day < before:
+            files.append(path)
+    return files
+
+
+def purge_run_files(root: Path, before: _dt.date) -> tuple[int, int]:
+    targets = purgeable_run_files(root, before)
+    deleted = 0
+    freed = 0
+    for path in targets:
+        try:
+            freed += path.stat().st_size
+            path.unlink()
+            deleted += 1
+        except FileNotFoundError:
+            continue
+    directory = archive_path(root, ARCHIVE_RUNS)
+    if directory.is_dir():
+        for child in sorted(directory.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+            if child.is_dir():
+                try:
+                    child.rmdir()
+                except OSError:
+                    pass
+    return deleted, freed
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    root = require_root(args.root)
+    state = load_state(root)
+    purge_before: _dt.date | None = None
+    if getattr(args, "purge_runs_before", None):
+        try:
+            purge_before = _dt.date.fromisoformat(args.purge_runs_before)
+        except ValueError as exc:
+            raise VHError(f"--purge-runs-before 需要 YYYY-MM-DD 日期：{args.purge_runs_before}") from exc
+
+    task_candidates = archive_task_candidates(state)
+    history_count = max(0, len(state.get("history", [])) - HOT_HISTORY_EVENTS)
+    snapshots = terminal_snapshot_files(root, state)
+    run_candidates = run_archive_candidates(root)
+    purge_files = purgeable_run_files(root, purge_before) if purge_before else []
+    purge_set = set(purge_files)
+    # A file that will be purged is not also "kept by compression"; keeping
+    # the preview and apply lists disjoint also makes their counts match.
+    run_candidates = [path for path in run_candidates if path not in purge_set]
+    run_bytes = sum(path.stat().st_size for path in run_candidates if path.exists())
+    purge_bytes = sum(path.stat().st_size for path in purge_files if path.exists())
+    snapshot_bytes = sum(path.stat().st_size for path, _ in snapshots if path.exists())
+
+    if not args.apply:
+        print("vh gc 预览（尚未修改文件）")
+        print(
+            f"  任务：{len(task_candidates)} 个终态任务将进入 archive/tasks/"
+            + (f"（{', '.join(t['id'] for t in task_candidates[:8])}{' …' if len(task_candidates) > 8 else ''}）" if task_candidates else "")
+        )
+        print(f"  历史：{history_count} 条事件将进入 archive/history/")
+        print(f"  快照：{len(snapshots)} 个终态快照将压缩（{snapshot_bytes} 字节）")
+        print(f"  运行记录：{len(run_candidates)} 个旧文件将压缩（{run_bytes} 字节）")
+        if purge_before:
+            print(
+                f"  永久清理：{len(purge_files)} 个运行文件早于 {purge_before.isoformat()}"
+                f"（{purge_bytes} 字节）"
+            )
+        print("执行：vh gc --apply" + (f" --purge-runs-before {purge_before.isoformat()}" if purge_before else ""))
+        return 0
+
+    deleted, freed = purge_run_files(root, purge_before) if purge_before else (0, 0)
+    archived_run_files = 0
+    for source in run_candidates:
+        if source.exists():
+            archive_run_file(root, source)
+            archived_run_files += 1
+    save_state(root, state)
+    print("gc 已完成：")
+    print(f"  归档终态任务：{len(task_candidates)}")
+    print(f"  归档历史事件：{history_count}")
+    print(f"  压缩终态快照：{len(snapshots)}")
+    print(f"  压缩旧运行文件：{archived_run_files}")
+    if purge_before:
+        print(
+            f"  永久清理运行文件：{deleted} 个，释放 {freed} 字节"
+            f"（早于 {purge_before.isoformat()}）"
+        )
+    return 0
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     root = require_root(args.root)
     state = load_state(root)
-    print_all_tasks(root, state, include_done=not args.open, json_mode=args.json)
+    print_all_tasks(
+        root,
+        state,
+        include_done=not args.open,
+        json_mode=args.json,
+        include_archived=args.all,
+    )
     return 0
 
 
 def cmd_show(args: argparse.Namespace) -> int:
     root = require_root(args.root)
     state = load_state(root)
-    task = get_task(state, args.task)
+    task, archive_record = task_with_record(root, state, args.task)
+    if archive_record:
+        print(f"归档任务（只读，归档于 {archive_record.get('archived_at', '')}）：")
     print(f"{task['id']} — {task['title']}")
     print(
         f"状态：{task['status']}（{STATUS_LABELS.get(task['status'], task['status'])}）  ·  "
@@ -1804,7 +2504,7 @@ def cmd_show(args: argparse.Namespace) -> int:
             print(f"  - {r['at']} [{r['result']} by {r['by']}{version}] {r['note']}")
     amendments = task.get("amendments", [])
     if amendments:
-        print(f"\n修订记录：共 {len(amendments)} 次（完整前后值在 state.json 的 amendments）")
+        print(f"\n修订记录：共 {len(amendments)} 次（完整前后值保存在任务记录的 amendments 中）")
         for amendment in amendments[-5:]:
             print(
                 f"  - {amendment.get('at')} by {amendment.get('by')} · "
@@ -1818,8 +2518,8 @@ def cmd_show(args: argparse.Namespace) -> int:
 def cmd_log(args: argparse.Namespace) -> int:
     root = require_root(args.root)
     state = load_state(root)
-    history = state.get("history", [])
-    if args.limit and args.limit > 0:
+    history = combined_history(root, state)
+    if not args.all and args.limit and args.limit > 0:
         history = history[-args.limit:]
     for entry in history:
         task = f" {entry.get('task')}" if entry.get("task") else ""
@@ -1849,15 +2549,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         errors.append(f"缺少 {HARNESS}/{PROTOCOL}；运行 `vh init` 同步通用 Agent 协议。")
     if not hpath(root, DECISIONS).is_file():
         warnings.append(f"缺少 {HARNESS}/{DECISIONS}；运行 `vh init` 补齐决策归档模板。")
-    for filename, budget in DOC_BUDGETS.items():
-        doc = hpath(root, filename)
-        if doc.is_file():
-            size = len(doc.read_text(encoding="utf-8", errors="replace"))
-            if size > budget:
-                warnings.append(
-                    f"{HARNESS}/{filename} 已有 {size} 字符（建议 <= {budget}）；"
-                    "当前事实留在 DESIGN，历史决策移到 DECISIONS，操作细节移出常读文档。"
-                )
+    warnings.extend(doc_budget_warnings(root))
     try:
         current_checks = normalize_checks(config.get("checks", []))
     except VHError as exc:
@@ -1889,6 +2581,25 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             problem = check_contract_problem(current_checks, active.get("check_contract"))
             if problem:
                 errors.append(f"活动任务 {active['id']} 的验证合同损坏：{problem}")
+    try:
+        archived_pairs = list_archived_tasks(root)
+    except VHError as exc:
+        archived_pairs = []
+        errors.append(f"归档校验失败：{exc}")
+    try:
+        read_archived_history(root)
+    except VHError as exc:
+        errors.append(f"历史归档校验失败：{exc}")
+    for part, is_snapshot in ((ARCHIVE_SNAPSHOTS, True), (ARCHIVE_RUNS, False)):
+        directory = archive_path(root, part)
+        if not directory.is_dir():
+            continue
+        for gz_path in sorted(directory.rglob("*.gz")):
+            try:
+                validate_gzip_archive(gz_path, snapshot=is_snapshot)
+            except VHError as exc:
+                errors.append(f"压缩归档校验失败：{exc}")
+    archived_ids = {str(task.get("id")) for task, _ in archived_pairs}
     seen=set()
     for task in state["tasks"]:
         tid = task.get("id", "?")
@@ -1896,7 +2607,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             errors.append(f"重复任务 ID：{tid}")
         seen.add(tid)
         for dep in task.get("depends_on", []):
-            if task_by_id(state, dep) is None:
+            if task_by_id(state, dep) is None and dep not in archived_ids:
                 errors.append(f"{tid} 依赖不存在：{dep}")
         if task.get("status") == "done":
             pending = [
@@ -1906,12 +2617,36 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             ]
             if pending:
                 errors.append(f"已完成任务 {tid} 仍有未满足的验收项：{', '.join(pending)}")
+    archived_seen: set[str] = set()
+    archived_by_id: dict[str, dict[str, Any]] = {}
+    for task, _ in archived_pairs:
+        tid = str(task.get("id", "?"))
+        if tid in seen:
+            errors.append(f"任务 {tid} 同时存在于热状态与归档")
+        if tid in archived_seen:
+            errors.append(f"归档中重复任务 ID：{tid}")
+        archived_seen.add(tid)
+        archived_by_id[tid] = task
+        if task.get("status") not in TERMINAL_STATUSES:
+            errors.append(f"归档任务 {tid} 不是终态：{task.get('status')}")
+    for task, _ in archived_pairs:
+        tid = str(task.get("id", "?"))
+        for dep in task.get("depends_on", []):
+            dep_task = task_by_id(state, dep) or archived_by_id.get(dep)
+            if dep_task is None:
+                errors.append(f"归档任务 {tid} 依赖不存在：{dep}")
+            elif task.get("status") == "done" and dep_task.get("status") != "done":
+                errors.append(f"归档任务 {tid} 已完成，但依赖 {dep} 未完成")
+    next_id = state.get("next_id")
+    if not isinstance(next_id, int) or isinstance(next_id, bool) or next_id <= max_task_number(root, state):
+        errors.append(f"state.next_id 应为大于所有热/归档任务编号的整数（当前为 {next_id!r}）。")
     for cycle in dependency_cycles(state):
         errors.append("任务依赖成环：" + " → ".join(cycle))
     print(f"vh {TOOL_VERSION} · 项目 {config.get('project', root.name)} · {root}")
     print(f"文档：protocol {'OK' if protocol_path(root).is_file() else 'MISSING'} · design {'OK' if hpath(root, DESIGN).is_file() else 'MISSING'} · runbook {'OK' if hpath(root, RUNBOOK).is_file() else 'MISSING'} · decisions {'OK' if hpath(root, DECISIONS).is_file() else 'MISSING'} · tasks.md {'OK' if hpath(root, TASKS).is_file() else 'MISSING'}")
     print(f"Agent 入口：AGENTS.md {'OK' if '<!-- vibe-harness:begin -->' in agent_content else 'MISSING'} · 其他适配器：{', '.join(installed_adapters) if installed_adapters else '未安装（可选）'}")
     print(f"检查命令：{len(config.get('checks', []))} 个")
+    print(f"归档：任务 {len(archived_pairs)} 个 · 热终态保留目标 {HOT_TERMINAL_TASKS} 个（受保护的旧任务占名额）、{HOT_HISTORY_EVENTS} 条历史、每任务 {KEEP_RUNS_PER_TASK} 次运行记录")
     for e in errors:
         print("ERROR: " + e)
     for w in warnings:
@@ -1926,7 +2661,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 AGENT_BLOCK = """<!-- vibe-harness:begin -->
 ## Vibe Coding Harness（适用于所有编码 Agent/编辑器）
 
-本仓库使用 `.harness/` 作为与工具无关的编码工作流。修改源码或测试前，先运行 `vh status`，并阅读 `.harness/AGENT_PROTOCOL.md`、`.harness/DESIGN.md`、`.harness/RUNBOOK.md`、`.harness/TASKS.md`；查历史决策时再读 `.harness/DECISIONS.md`。没有 `doing` 状态的活动任务不要编辑代码。用 `vh` 完成 add → plan → start → verify → submit → review；只有真人能验证的标准用 `--manual-accept`，审核前由真人 `vh confirm --by human`；不得伪造检查、验收或审阅，不得手改 `.harness/state.json`、`.harness/runs/`、`.harness/snapshots/`。
+本仓库使用 `.harness/` 作为与工具无关的编码工作流。修改源码或测试前，先运行 `vh status`，并阅读 `.harness/AGENT_PROTOCOL.md`、`.harness/DESIGN.md`、`.harness/RUNBOOK.md`、`.harness/TASKS.md`；查历史决策时再读 `.harness/DECISIONS.md`。没有 `doing` 状态的活动任务不要编辑代码。用 `vh` 完成 add → plan → start → verify → submit → review；只有真人能验证的标准用 `--manual-accept`，审核前由真人 `vh confirm --by human`；不得伪造检查、验收或审阅，不得手改 `.harness/state.json`、`.harness/runs/`、`.harness/snapshots/` 或 `.harness/archive/`。旧任务用 `vh list --all` / `vh show <id>` 查，整理运行证据用 `vh gc`。
 <!-- vibe-harness:end -->"""
 
 MANAGED_BLOCK_RE = re.compile(
@@ -1989,7 +2724,7 @@ DSH 全局技能只是可选的自动触发层；本文件不依赖 DSH。
 2. 阅读 `.harness/AGENT_PROTOCOL.md`、`.harness/DESIGN.md`、`.harness/RUNBOOK.md`、`.harness/TASKS.md` 和当前任务（`vh show <id>`）。需要查历史决定时才读 `.harness/DECISIONS.md`；它是按需参考，不是每轮全文。
 3. 没有 `doing` 状态的活动任务时，不编辑源码或测试。选择匹配的待办，或用 `vh add` 创建一个可独立验收的小任务。
 4. 只修改任务 `--allow` 匹配的路径。不要为了通过而悄悄扩大范围、削弱测试或造一个永远通过的检查。
-5. 不手改 `.harness/state.json`、`.harness/TASKS.md`（生成物）、`.harness/runs/`、`.harness/snapshots/`；用 `vh` 命令推进状态。不要删除或替换已绑定的检查来让验证变绿。
+5. 不手改 `.harness/state.json`、`.harness/TASKS.md`（生成物）、`.harness/runs/`、`.harness/snapshots/` 或 `.harness/archive/`；用 `vh` 命令推进状态。不要删除或替换已绑定的检查来让验证变绿。
 6. 只有真实 `vh verify` 通过后才能 `vh submit`；只有复核之后才能 `vh review --pass`。人工验收项要由真人 `vh confirm --by human`。不能伪造退出码、测试输出、验收或审阅者类型。
 7. 若用户只是问问题、查资料或没有要求修改，不要创建任务或修改文件。
 
@@ -2107,8 +2842,20 @@ vh cancel T-001 --reason '需求已取消'
 - `AGENT_PROTOCOL.md`、`DESIGN.md`、`RUNBOOK.md`、`TASKS.md` 是开工常读；`DECISIONS.md` 是按需查的历史归档。
 - `DESIGN.md` 只写**当前为真**的目标、架构、约束和接口；不要追加决策流水。历史决定、方案比较、踩坑经过写进 `DECISIONS.md`，并带上日期与影响。
 - `DESIGN.md` 目标不超过 8000 字符、`RUNBOOK.md` 不超过 6000 字符；`vh doctor` 超预算会提醒。超长时先把细节移到按需文档，再保留链接。
-- `TASKS.md` 是自动生成的简报：显示活动、待办和最近完成/取消任务，不保留全部历史；完整任务用 `vh list` / `vh show`。
+- `TASKS.md` 是自动生成的简报：显示活动、待办和最近完成/取消任务，不保留全部历史；完整任务用 `vh list --all` / `vh show`。
 - 只有新增会改变长期约束的决策才写 `DESIGN.md` 一行摘要并链接 `DECISIONS.md`；不要把每个任务的完整方案贴进设计文档。
+- `DECISIONS.md` 过大时可按年份把旧条目移到 `.harness/decisions/YYYY.md`，在主文件留索引；年档与常读长期文档一样进入开工快照，修改要在 `--allow` 范围内；`vh` 不自动猜测或搬移历史内容。
+
+## 归档与长期运行
+
+- 热状态有界：`state.json` 保留所有未结束任务（`doing`、`review`、`planned`、`todo`、`blocked`），以 20 个终态任务为保留目标，并保留最近 200 条历史事件。超出时先归档最旧且未被未结束任务依赖的终态任务；受保护的旧终态会占一个保留名额，保护项过多时热终态数可能超过 20。完整旧任务与事件自动进入 `.harness/archive/tasks/` 和 `.harness/archive/history/`。
+- 工具版本升级后先运行 `vh init`，同步 state schema、config、协议和已安装适配器；旧 schema 的写命令会被拒绝，不要手工改 state 绕过。
+- 仍被未结束任务依赖的终态任务会留在热状态。归档的已完成任务仍可作为 `--depends` 依赖，`vh start` / `vh next` 会读取它。不要手改归档文件来绕过状态机。
+- `vh show <ID>` 透明读取热任务或归档任务；`vh list --all` 显示归档摘要；`vh log --all` 合并且显示全部历史事件。默认 `vh list` 与 `vh log` 仍只输出常用范围。
+- 终态任务（`done` / `cancelled`）的快照会自动压缩到 `.harness/archive/snapshots/`；只有进行中的任务才需要 `snapshots/`。`vh gc` 默认只预览，`vh gc --apply` 把超出每任务 20 次保留窗口的运行文件压缩到 `.harness/archive/runs/`。
+- 需要真正删除旧运行证据时，必须明确运行 `vh gc --purge-runs-before YYYY-MM-DD --apply`。它永久删除 `runs/` 和 `archive/runs/` 中该日期之前的文件，但不会删除归档任务记录。日常不要主动清理审阅证据。
+- 归档任务与事件应随 Git 提交并保留；`archive/runs/`、`archive/snapshots/` 是 git 忽略的本机冷数据。归档让热文件和上下文有界，不等于总磁盘或既有 Git 历史自动缩小。
+- `vh status` / `vh start` / `vh doctor` 会提示 `DESIGN.md`、`RUNBOOK.md` 超预算；`vh doctor` 也会检查归档完整性与依赖。出现归档损坏时不要手改修复，先从 Git 或备份恢复并运行 `vh doctor`。
 
 ## 新项目初始化
 
@@ -2404,11 +3151,18 @@ def runbook_template(name: str) -> str:
 - 已做独立复核（至少换一个新上下文/模型读过 diff）；高风险路径有人审。
 - 更新 DESIGN.md（只写当前事实）、RUNBOOK.md（只留仍有效的规则）；决策与事故经过写 DECISIONS.md。
 
+## 归档与长期运行
+
+- 不要手工删减 `state.json` 里的历史来“瘦身”：未结束任务始终保留在热状态，超过窗口的终态任务与事件由 `vh` 自动归档。仍被未结束任务依赖的终态任务会留在热状态。
+- 旧任务用 `vh list --all` / `vh show <id>` 查，全部历史用 `vh log --all`。不要修改 `.harness/archive/` 里的归档文件。
+- `vh gc` 只预览；确认后 `vh gc --apply` 压缩旧运行文件。`--purge-runs-before YYYY-MM-DD --apply` 会永久删除运行证据，执行前确认保留要求。
+- 归档任务和事件随 Git 保留；旧运行/快照压缩件是本机冷数据。热状态有界不代表既有 Git 历史自动缩小。
+
 ## 红线
 
 - 不把密钥、令牌、生产环境配置写进仓库或日志。
 - 不自动删除数据、覆盖生产数据或执行不可逆迁移；先确认并写回滚办法。
-- 不修改运行时状态目录 `.harness/runs/`、`.harness/snapshots/`；不手改 `state.json`。
+- 不修改运行时状态目录 `.harness/runs/`、`.harness/snapshots/`、`.harness/archive/`；不手改 `state.json`；清理只走 `vh gc`。
 - 不通过让测试删除或 mock 掉真实风险来“变绿”。
 
 ## 已知坑与规则
@@ -2422,6 +3176,7 @@ def decisions_template(name: str) -> str:
 
 > 只追加历史，不改写过去。记录改变架构、接口或长期约束的决定，以及值得复用的踩坑经过。
 > 本文件是参考资料，不是每轮必读；每个任务只检索相关条目。不要把聊天流水账写进来。
+> 文件过大时可按年份把旧条目移到 `.harness/decisions/YYYY.md`，并在本文件保留索引；年档也受任务快照范围约束。
 
 ## 条目格式
 
@@ -2586,7 +3341,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_cancel)
 
     p = sub.add_parser("list", help="列出任务")
-    p.add_argument("--open", action="store_true", help="只显示未完成任务")
+    list_group = p.add_mutually_exclusive_group()
+    list_group.add_argument("--open", action="store_true", help="只显示未完成任务")
+    list_group.add_argument("--all", action="store_true", help="同时显示归档任务（只读）")
     p.add_argument("--json", action="store_true", help="输出 JSON")
     p.set_defaults(func=cmd_list)
 
@@ -2609,10 +3366,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("log", help="查看状态变更历史")
     p.add_argument("--limit", type=int, default=30, help="最多显示多少条，默认 30")
+    p.add_argument("--all", action="store_true", help="包含归档历史，显示全部事件")
     p.set_defaults(func=cmd_log)
 
     p = sub.add_parser("doctor", help="检查 Harness 文件、状态和配置是否健康")
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("gc", help="整理归档任务/历史并压缩旧运行证据；默认只预览")
+    p.add_argument("--apply", action="store_true", help="实际执行整理（不加时只预览）")
+    p.add_argument(
+        "--purge-runs-before",
+        metavar="YYYY-MM-DD",
+        help="永久删除该日期之前的运行证据，同时作用于 runs/ 与 archive/runs/；需配合 --apply",
+    )
+    p.set_defaults(func=cmd_gc)
 
     return parser
 
@@ -2636,16 +3403,20 @@ def main(argv: list[str] | None = None) -> int:
             cmd_amend,
             cmd_cancel,
             cmd_check,
+            cmd_gc,
         }
         if func is cmd_adapters and getattr(args, "adapters_command", None) not in ("install", "remove"):
             mutating = False
         if func is cmd_check and getattr(args, "check_command", None) not in ("add", "remove"):
+            mutating = False
+        if func is cmd_gc and not getattr(args, "apply", False):
             mutating = False
         if mutating:
             start = args.root.expanduser().resolve() if args.root else Path.cwd().resolve()
             root = find_root(start)
             if root is not None:
                 with harness_lock(root):
+                    require_current_state_for_write(root)
                     return int(func(args))
         return int(func(args))
     except VHError as exc:

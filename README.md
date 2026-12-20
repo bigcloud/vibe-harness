@@ -1,4 +1,4 @@
-# Vibe Coding Harness 0.3
+# Vibe Coding Harness 0.4
 
 [![CI](https://github.com/bigcloud/vibe-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/bigcloud/vibe-harness/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -7,6 +7,8 @@
 
 - **`vh` 命令**：任务状态机、文件快照、范围检查、验证执行、证据留存、审阅记录。
 - **0.3 的证据模型**：检查绑定任务、提交与审阅复核树摘要、验收项结构化、人工验收确认与修订审计。
+- **0.4 的归档与保留**：`state.json` 只保留有界工作集；旧任务和事件自动归档、可透明查询；
+  `vh gc` 压缩旧运行证据，并提供显式清理入口。
 - **项目级协议**：`.harness/AGENT_PROTOCOL.md` 是规范正文，`AGENTS.md` 是默认入口。
 - **工具适配器**：按需把规则放入 Claude Code、Cursor、GitHub Copilot、Gemini CLI、Qoder 等工具会读取的项目文件。
 - **DSH 技能（可选）**：只是让 DSH 自动触发同一套流程，不是依赖。
@@ -22,7 +24,7 @@
 git clone https://github.com/bigcloud/vibe-harness.git
 cd vibe-harness
 ./install.sh --no-dsh
-vh --version   # vh 0.3.0
+vh --version   # vh 0.4.0
 ```
 
 `--no-dsh` 只安装命令行工具。如果你在 DSH 中使用，并希望同步可选的全局技能，可以
@@ -121,15 +123,40 @@ vh review T-001 --pass --note '复核 diff 和测试结果，验收标准逐条�
     ├── DECISIONS.md                    # 按需查的历史决定/经过，只追加
     ├── TASKS.md                       # 每次状态变化自动生成，不要手改
     ├── state.json                     # 机器状态，不要手改
-    ├── runs/                          # 真实验证日志与结果 JSON（git 忽略）
-    └── snapshots/                     # 每任务开工快照（git 忽略）
+    ├── runs/                          # 仍需热保留的验证日志与结果 JSON（git 忽略）
+    ├── snapshots/                     # 进行中任务的开工快照（git 忽略）
+    └── archive/
+        ├── tasks/                     # 更早终态任务的完整记录（建议提交 Git）
+        ├── history/                   # 按月归档的事件 JSONL（建议提交 Git）
+        ├── runs/                      # 旧验证日志的 .gz（git 忽略）
+        └── snapshots/                 # 终态快照的 .gz（git 忽略）
 ```
 
-适配器文件只放一个指向 `.harness/AGENT_PROTOCOL.md` 的短块，不是另一套规则。后来改了协议，运行 `vh init` 会同步生成文件；再运行一次 `vh adapters install <名称>` 会更新已有适配器块。
+适配器文件只放一个指向 `.harness/AGENT_PROTOCOL.md` 的短块，不是另一套规则。后来改了协议，运行 `vh init` 会同步协议、`AGENTS.md` 和已经安装的适配器块；也可再运行一次 `vh adapters install <名称>` 单独刷新。
 
-`.harness/.gitignore` 避免提交运行时日志、快照和锁文件；建议提交 `AGENT_PROTOCOL.md`、`config.json`、`state.json`、`DESIGN.md`、`RUNBOOK.md`、`DECISIONS.md`、`TASKS.md`。
+`.harness/.gitignore` 避免提交运行时日志、旧运行产物、快照和锁文件；建议提交 `AGENT_PROTOCOL.md`、`config.json`、`state.json`、`DESIGN.md`、`RUNBOOK.md`、`DECISIONS.md`、`TASKS.md`，以及 `.harness/archive/tasks/`、`.harness/archive/history/`。归档任务和事件是长期审计记录，压缩的运行产物是本机冷数据。
 
-文档分为常读的核心与按需档案。`AGENT_PROTOCOL.md`、`DESIGN.md`、`RUNBOOK.md`、`TASKS.md` 每轮开工读；`DECISIONS.md` 只在需要历史背景时检索。`DESIGN.md` 建议不超过 8000 字符、`RUNBOOK.md` 不超过 6000；超预算时 `vh doctor` 只警告，不阻止任务。`TASKS.md` 只显示当前/待办任务和最近 10 个已完成或取消任务的摘要，完整历史用 `vh list` / `vh show`。
+文档分为常读的核心与按需档案。`AGENT_PROTOCOL.md`、`DESIGN.md`、`RUNBOOK.md`、`TASKS.md` 每轮开工读；`DECISIONS.md` 只在需要历史背景时检索。`DESIGN.md` 建议不超过 8000 字符、`RUNBOOK.md` 不超过 6000；超预算时 `vh status`、`vh start`、`vh doctor` 都会警告，不阻止任务。`TASKS.md` 只显示当前/待办任务和最近 10 个已完成或取消任务的摘要；更早的完整任务要 `vh list --all` 找到并用 `vh show <ID>` 读取。`DECISIONS.md` 过大时可按年份把旧条目移到 `.harness/decisions/YYYY.md`，在 `DECISIONS.md` 保留索引；这些长期文档仍受验证快照约束。
+
+## 归档与长期运行（0.4）
+
+`state.json` 不是无限追加的日志。每次正常保存时，vh 自动做三件事：
+
+1. **终态任务有界**：`doing`、`review`、`planned`、`todo`、`blocked` 等未结束任务始终留在热状态；`done` / `cancelled` 以 20 个为保留目标，超出时先归档最旧且没有未结束任务依赖的终态任务，完整记录写入 `.harness/archive/tasks/T-001.json`。仍被未结束任务 `depends_on` 引用的旧终态任务不会被归档，但会占用一个保留名额，所以某个较新的非保护任务可能更早归档；只有受保护任务多到选不出足够的可归档候选时，热终态数才会超过 20。归档任务仍可被新任务依赖，`vh start` 会把它识别为已完成依赖。
+2. **事件历史有界**：`state.json` 只保留最近 200 条事件；更早事件按月写入 `.harness/archive/history/YYYY-MM.jsonl`。`vh log` 默认显示最近 30 条（含归档），`vh log --all` 显示全部。
+3. **快照按生命周期保留**：任务到达 `done` / `cancelled` 后，它的开工快照自动压缩到 `.harness/archive/snapshots/`，不再占据 `.harness/snapshots/`。
+
+`vh list --all` 同时列出热任务和只读归档任务；`vh show T-001` 无论是热任务还是归档任务都透明读取。`vh list` 默认不扫描归档。
+
+运行日志在 `vh gc` 中处理：每个任务只在 `.harness/runs/` 保留最近 20 次验证的 JSON 和日志，更早的文件压缩到 `.harness/archive/runs/<task>/`。默认 `vh gc` 只预览，`vh gc --apply` 才执行；归档任务/历史/快照也属于同一预览。若确实要删除旧证据，必须显式运行：
+
+```bash
+vh gc --purge-runs-before 2026-12-01 --apply
+```
+
+这会永久删除 `runs/` 与 `archive/runs/` 中该日期之前的运行文件；它不删除已归档的任务记录。日常保留策略不会自动删除审计任务，归档会继续随任务数量增长，只是移出热状态和每轮上下文。归档任务与事件应提交 Git；在之前的 Git 历史中已经产生的旧状态无法由 vh 自动消除。
+
+从 0.3 升级时，先运行 `vh init`。它会把 state schema 2 升到 3，并同步 config 的 `protocol_version`、协议正文和 Agent 入口；在读旧 state 的只读命令仍可展示迁移后的视图，但写命令会在旧 schema 未正式升级时拒绝，避免出现“新 state + 旧协议”的混用。
 
 ## 状态机
 
@@ -160,7 +187,7 @@ vh review T-001 --pass --note '复核 diff 和测试结果，验收标准逐条�
 - **高风险必须人审**：`--risk high` 的任务，`--by agent` / `--by subagent` 不能让其完成，必须 `--by human`。
 - **依赖有效且无环**：被依赖任务未 `done` 时不能 `vh start`；`amend` 和 `vh doctor` 会检查依赖环。
 - **修订要留审计**：所有 `vh amend` 必须写 `--reason`；记录 `by`、原因以及每个变更字段的 before/after。任务开始后删改既有验收、改变 `--allow`、把 high risk 降级都需要 `--by human`；Agent 只能追加验收。
-- **留下审计轨迹**：状态变化、修订前后值、验证日志和审阅树摘要在 `.harness/`。
+- **留下审计轨迹，同时让热状态有界**：状态变化、修订前后值、验证日志和审阅树摘要在 `.harness/`；超过热保留窗口的终态任务/事件进入 `.harness/archive/` 并可 `vh show` / `vh list --all` / `vh log --all` 读取。活动、待办、审阅中和阻塞任务永远不会被归档。
 - **写操作串行化**：会改状态的 `vh` 命令通过 `.harness/.lock` 的协作式文件锁串行执行；状态与 TASKS 各自原子替换。锁不能约束绕过 `vh` 直接写文件的外部程序。
 
 ## 常用命令
@@ -183,8 +210,9 @@ vh review T-001 --pass --note '复核 diff 和测试结果，验收标准逐条�
 | 阻塞 / 恢复 | `vh block T-001 --reason '...'` / `vh resume T-001` |
 | 改范围或验收 | `vh amend T-001 --allow 'src/**' --accept '...' --reason '原因' [--by human]`（按类别替换列表，留前后值） |
 | 取消任务 | `vh cancel T-001 --reason '...'` |
-| 所有任务 / 某任务详情 | `vh list` / `vh show T-001` |
-| 审计记录 | `vh log` |
+| 所有任务 / 某任务详情 | `vh list`（加 `--all` 含归档）/ `vh show T-001`（归档透明读取） |
+| 审计记录 | `vh log`（加 `--all` 含归档） |
+| 归档与清理 | `vh gc` 预览；`vh gc --apply` 执行；`vh gc --purge-runs-before YYYY-MM-DD --apply` 永久清理旧运行证据 |
 | 自检 | `vh doctor` |
 
 全局选项 `-C <项目目录>` 可放在子命令前；也可从项目子目录运行，`vh` 会向上查找 `.harness/config.json`。
@@ -195,7 +223,7 @@ DSH 全局技能位于 `~/.dsh/skills/vibe-harness/SKILL.md`。它和项目协�
 
 ## 验证这套系统
 
-源码测试位于 `tests/test_vh.py`，覆盖完整生命周期、范围越界、验证过期、审阅打回、检查阶段越界与检查期间文件变化、检查配置篡改、人工验收确认与摘要失效、amend 人工门槛与 before/after 审计、依赖环、并发写锁、旧 state 迁移、旧验证缺少摘要、TASKS 精简，以及工具无关协议、旧规则块升级、适配器安装、幂等和 `vh prompt`。
+源码测试位于 `tests/test_vh.py`，覆盖完整生命周期、范围越界、验证过期、审阅打回、检查阶段越界与检查期间文件变化、检查配置篡改、人工验收确认与摘要失效、amend 人工门槛与 before/after 审计、依赖环、并发写锁、旧 state 迁移、旧验证缺少摘要、TASKS 精简、任务/历史归档与透明查询、归档依赖、终态快照、运行日志压缩与显式清理，以及工具无关协议、旧规则块升级、适配器安装、幂等和 `vh prompt`。
 
 ```bash
 python3 -m unittest discover -s tests -q
@@ -215,6 +243,7 @@ python3 -m pytest -q
 - 快照对比会读取项目文件内容，以减少“只改了一点点”的漏检；但一次检查期间先改后还原这类瞬时变化无法从前后快照发现。检查应只读或只写被排除的产物。极大的目录请靠 `.gitignore` 排除生成物。
 - 检查以独立进程组启动并在超时后整组终止，日志有大小上限；它不是系统调用沙箱。检查脚本仍拥有当前用户的权限，需要隔离时请在容器/沙箱中运行。
 - `.harness/.lock` 是 vh 命令之间的协作锁。直接手改 `config.json` 或任意项目文件会绕过锁，但随后的验证摘要/范围检查能暴露持久化的篡改（瞬时篡改不保证可发现）。
+- 归档是**热状态与运行产物的保留层**，不是磁盘压缩器：`.harness/archive/tasks/` 和 `.harness/archive/history/` 默认随 Git 提交并继续增长，已发生的 Git 历史也不会被 vh 重写。`.harness/archive/runs/`、`.harness/archive/snapshots/` 被 Git 忽略，只在本机保留。若需要真正删除旧验证证据，必须显式使用 `vh gc --purge-runs-before ... --apply`；`vh gc` 的默认预览不会改动文件。
 - 它不是“没有工程判断也能上生产”的许可证。高风险路径仍需要人理解和兜底。
 
 ## 参与贡献

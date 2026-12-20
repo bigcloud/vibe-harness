@@ -15,7 +15,7 @@ description: "当项目祖先目录中存在 .harness/config.json，或用户要
 2. 没有 `doing` 状态的活动任务时，不编辑源码或测试。先完成下面“选择/创建任务 → 写方案 → 启动”的步骤；初始化时填写 `.harness/DESIGN.md` / `RUNBOOK.md` / `DECISIONS.md` 属于 bootstrap 例外。
 3. 只修改任务 `--allow` 允许的路径。绝不为过关而悄悄扩大范围、削弱测试、替换/删除检查或造一个永远通过的检查。
 4. 只有 `vh verify` 通过后才能 `vh submit`；只有复核之后才能 `vh review --pass`。只能由真人验证的标准必须用 `--manual-accept` 创建，并由真人 `vh confirm --by human`。绝不能伪造通过、验收、审阅者类型或测试结果。
-5. 不手改 `.harness/state.json`、`.harness/TASKS.md`（生成物）、`.harness/runs/`、`.harness/snapshots/`；用 `vh` 推进状态。
+5. 不手改 `.harness/state.json`、`.harness/TASKS.md`（生成物）、`.harness/runs/`、`.harness/snapshots/`、`.harness/archive/`；用 `vh` 推进状态，归档与清理用 `vh gc`。
 6. 若当前只是解释问题、查资料或用户没要求改动，不要创建任务或改文件。
 7. 若项目没有 Harness，只有当用户要求启用/使用 Harness 时才运行 `vh init`。常规无关问答不要初始化。
 
@@ -162,8 +162,12 @@ vh cancel T-001 --reason '需求已取消'
 
 - 常读：`AGENT_PROTOCOL.md`、`DESIGN.md`、`RUNBOOK.md`、`TASKS.md`；按需查：`DECISIONS.md`。
 - `DESIGN.md` 只写当前有效的目标和约束，`RUNBOOK.md` 只留仍有效的规则；目标分别不超过 8000 / 6000 字符。历史决定、方案比较和踩坑经过写进 `DECISIONS.md`，不要继续把它们堆进常读文档。
-- 不要把每个任务的完整方案和全部完成记录追加到 DESIGN；方案留在任务状态（`vh show`），`TASKS.md` 只显示最近 10 个完成/取消摘要。
-- `vh doctor` 会提示超预算、缺失 DECISIONS、依赖环、review 证据过期、done 验收未满足等结构问题。
+- 不要把每个任务的完整方案和全部完成记录追加到 DESIGN；方案留在任务状态（`vh show`），`TASKS.md` 只显示最近 10 个完成/取消摘要。`DECISIONS.md` 过大时可按年把旧条目移到 `.harness/decisions/YYYY.md` 并在主文件留索引（年档也进入任务快照）。
+- 热状态有界：`state.json` 保留所有未结束任务、200 条事件，并以 20 个终态任务为保留目标；超出时归档最旧且未被未结束任务依赖的终态任务。受保护的旧终态占保留名额（保护项过多时热终态可超过 20）。更早的完整任务/事件自动进入 `.harness/archive/tasks/` 与 `.harness/archive/history/`。不要手工删 state，也不要直接改 archive。
+- `vh show <id>` 透明读取归档任务；`vh list --all` 查看归档摘要；`vh log --all` 查看全部历史。终态任务快照自动压缩到 `archive/snapshots/`。
+- `vh gc` 默认只预览，`vh gc --apply` 才把每任务超过最近 20 次的运行文件压缩到 `archive/runs/`。`vh gc --purge-runs-before YYYY-MM-DD --apply` 会永久删除运行证据，只能在确认保留要求后显式执行。
+- 升级 vh 后如果 state schema 还是旧的，写入会被拒绝并要求先运行 `vh init`；它会同步 config、协议、`AGENTS.md` 和已安装适配器。不要绕过该门槛手改 state。
+- `vh doctor` 会提示超预算、缺失 DECISIONS、归档损坏、依赖环、review 证据过期、done 验收未满足等结构问题；`vh status` / `vh start` 也会显示文档预算警告。
 
 ## 只初始化新项目时
 

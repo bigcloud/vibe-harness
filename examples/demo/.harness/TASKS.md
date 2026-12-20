@@ -1,6 +1,6 @@
 # Vibe Harness Tasks
 
-> 由 `vh` 自动生成，不要手改。先读 `.harness/AGENT_PROTOCOL.md`；用 `vh add / plan / start / verify / submit / review` 操作。旧的完成任务只保留最近摘要，完整记录用 `vh show <id>` 或 `vh list`。
+> 由 `vh` 自动生成，不要手改。先读 `.harness/AGENT_PROTOCOL.md`；用 `vh add / plan / start / verify / submit / review` 操作。旧的完成任务只保留最近摘要，完整记录用 `vh show <id>` 或 `vh list --all`（含归档）。
 
 ## 当前任务
 
@@ -15,4 +15,4 @@
 
 ---
 
-更新于 2026-12-21T00:06:52+08:00
+更新于 2026-12-21T00:50:31+08:00

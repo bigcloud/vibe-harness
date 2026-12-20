@@ -1,5 +1,5 @@
 {
-  "schema": 2,
+  "schema": 3,
   "next_id": 3,
   "active_id": null,
   "tasks": [
@@ -169,86 +169,100 @@
       "at": "2026-12-20T18:10:02+08:00",
       "event": "init",
       "task": null,
-      "detail": "initialized Vibe Notes Demo"
+      "detail": "initialized Vibe Notes Demo",
+      "id": "legacy-0-legacy-5d209"
     },
     {
       "at": "2026-12-20T18:11:52+08:00",
       "event": "check_added",
       "task": null,
-      "detail": "test: python3 -m unittest discover -s tests -q"
+      "detail": "test: python3 -m unittest discover -s tests -q",
+      "id": "legacy-1-legacy-717e6"
     },
     {
       "at": "2026-12-20T18:11:52+08:00",
       "event": "task_added",
       "task": "T-001",
-      "detail": "按关键词搜索笔记"
+      "detail": "按关键词搜索笔记",
+      "id": "legacy-2-legacy-dcdf2"
     },
     {
       "at": "2026-12-20T18:11:54+08:00",
       "event": "planned",
       "task": "T-001",
-      "detail": "目标：新增 search_notes(notes, query) 关键词搜索。 非目标：不引入索引、不改 add_note/list_notes 的行为、不增加持久化。 实现： - 在 notes.py 新增纯函数 search_notes(notes, query)。 - query 去首尾空白并转小写；空查询返回 list(notes)。 - 对每条笔记检查 query 是否出现在 titl…"
+      "detail": "目标：新增 search_notes(notes, query) 关键词搜索。 非目标：不引入索引、不改 add_note/list_notes 的行为、不增加持久化。 实现： - 在 notes.py 新增纯函数 search_notes(notes, query)。 - query 去首尾空白并转小写；空查询返回 list(notes)。 - 对每条笔记检查 query 是否出现在 titl…",
+      "id": "legacy-3-legacy-353d9"
     },
     {
       "at": "2026-12-20T18:11:54+08:00",
       "event": "started",
       "task": "T-001",
-      "detail": "5 file baseline"
+      "detail": "5 file baseline",
+      "id": "legacy-4-legacy-fc4cd"
     },
     {
       "at": "2026-12-20T18:12:02+08:00",
       "event": "verify_pass",
       "task": "T-001",
-      "detail": "T-001-20261220-181202-dd39"
+      "detail": "T-001-20261220-181202-dd39",
+      "id": "legacy-5-legacy-828ed"
     },
     {
       "at": "2026-12-20T18:12:07+08:00",
       "event": "submitted",
       "task": "T-001",
-      "detail": "新增 search_notes：匹配标题或正文、忽略大小写、空查询返回副本、无命中返回空列表；补 5 个单测（总数 8）并更新 README。vh verify PASS，日志 .harness/runs/T-001-20261220-181202-dd39.log。"
+      "detail": "新增 search_notes：匹配标题或正文、忽略大小写、空查询返回副本、无命中返回空列表；补 5 个单测（总数 8）并更新 README。vh verify PASS，日志 .harness/runs/T-001-20261220-181202-dd39.log。",
+      "id": "legacy-6-legacy-0f37e"
     },
     {
       "at": "2026-12-20T18:12:50+08:00",
       "event": "review_pass",
       "task": "T-001",
-      "detail": "只读独立复核 PASS：已核对 DESIGN/RUNBOOK/TASKS、完整 diff 与验证日志；改动仅 notes.py、tests/test_notes.py、README.md，均在允许范围。search_notes 对标题或正文做大小写不敏感子串匹配，空白查询返回 list(notes) 副本，无命中返回 []，不修改入参。实际运行测试命令 Ran 8 tests，OK。未发现阻塞性缺陷；非阻塞项：README.md:21 仍使用旧 unittest 命令，另建后续任务修正。"
+      "detail": "只读独立复核 PASS：已核对 DESIGN/RUNBOOK/TASKS、完整 diff 与验证日志；改动仅 notes.py、tests/test_notes.py、README.md，均在允许范围。search_notes 对标题或正文做大小写不敏感子串匹配，空白查询返回 list(notes) 副本，无命中返回 []，不修改入参。实际运行测试命令 Ran 8 tests，OK。未发现阻塞性缺陷；非阻塞项：README.md:21 仍使用旧 unittest 命令，另建后续任务修正。",
+      "id": "legacy-7-legacy-cda20"
     },
     {
       "at": "2026-12-20T18:12:50+08:00",
       "event": "task_added",
       "task": "T-002",
-      "detail": "修正示例 README 的测试命令"
+      "detail": "修正示例 README 的测试命令",
+      "id": "legacy-8-legacy-9ff66"
     },
     {
       "at": "2026-12-20T18:12:54+08:00",
       "event": "planned",
       "task": "T-002",
-      "detail": "只改 README.md：把“运行测试”命令从会发现 0 个测试的 python3 -m unittest -q 改为 python3 -m unittest discover -s tests -q，与 RUNBOOK 和 vh check 一致。低风险；运行 vh verify 确认测试仍为 8 个。"
+      "detail": "只改 README.md：把“运行测试”命令从会发现 0 个测试的 python3 -m unittest -q 改为 python3 -m unittest discover -s tests -q，与 RUNBOOK 和 vh check 一致。低风险；运行 vh verify 确认测试仍为 8 个。",
+      "id": "legacy-9-legacy-3a0f1"
     },
     {
       "at": "2026-12-20T18:12:54+08:00",
       "event": "started",
       "task": "T-002",
-      "detail": "5 file baseline"
+      "detail": "5 file baseline",
+      "id": "legacy-10-legacy-4022b"
     },
     {
       "at": "2026-12-20T18:12:57+08:00",
       "event": "verify_pass",
       "task": "T-002",
-      "detail": "T-002-20261220-181257-b4b5"
+      "detail": "T-002-20261220-181257-b4b5",
+      "id": "legacy-11-legacy-d9d36"
     },
     {
       "at": "2026-12-20T18:12:58+08:00",
       "event": "submitted",
       "task": "T-002",
-      "detail": "README 的运行测试命令改为 python3 -m unittest discover -s tests -q，与 RUNBOOK 和固定检查一致；验证真实运行 8 个测试通过。"
+      "detail": "README 的运行测试命令改为 python3 -m unittest discover -s tests -q，与 RUNBOOK 和固定检查一致；验证真实运行 8 个测试通过。",
+      "id": "legacy-12-legacy-fcebb"
     },
     {
       "at": "2026-12-20T18:12:58+08:00",
       "event": "review_pass",
       "task": "T-002",
-      "detail": "复核 diff：仅 README.md 一行测试命令更新，与 RUNBOOK 和 vh check 一致；8 个 unittest 实际通过，范围合规。"
+      "detail": "复核 diff：仅 README.md 一行测试命令更新，与 RUNBOOK 和 vh check 一致；8 个 unittest 实际通过，范围合规。",
+      "id": "legacy-13-legacy-94aa0"
     }
   ],
-  "updated_at": "2026-12-21T00:06:52+08:00"
+  "updated_at": "2026-12-21T00:50:31+08:00"
 }

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import gzip
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -351,7 +353,7 @@ class VHTestCase(unittest.TestCase):
         agent = (self.root / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn(".harness/AGENT_PROTOCOL.md", agent)
         config = json.loads((self.root / ".harness" / "config.json").read_text(encoding="utf-8"))
-        self.assertEqual(config["protocol_version"], 3)
+        self.assertEqual(config["protocol_version"], 4)
         doctor = self.ok("doctor")
         self.assertIn("protocol OK", doctor.stdout)
         # A generated protocol is refreshed by init when stale.
@@ -456,6 +458,19 @@ class VHTestCase(unittest.TestCase):
             result = self.must_fail("adapters", "install", name, cwd=fresh)
             self.assertIn("不是 vh 管理的文件", result.stderr)
             self.assertEqual(target.read_text(encoding="utf-8"), "user-owned rule\n")
+
+    def test_init_refreshes_managed_adapter_blocks(self) -> None:
+        self.ok("adapters", "install", "claude", "cursor")
+        claude = self.root / "CLAUDE.md"
+        original = claude.read_text(encoding="utf-8")
+        claude.write_text(
+            original.replace(" 或 `.harness/archive/`", "") + "\nuser note\n", encoding="utf-8"
+        )
+        refreshed = self.ok("init").stdout
+        self.assertIn("已同步已有适配器", refreshed)
+        updated = claude.read_text(encoding="utf-8")
+        self.assertIn(" 或 `.harness/archive/`", updated)
+        self.assertIn("user note", updated)
 
     def test_qoder_rule_is_always_on_and_removable(self) -> None:
         installed = self.ok("adapters", "install", "qoder")
@@ -628,6 +643,28 @@ class VHTestCase(unittest.TestCase):
             "本任务包含已评审的设计文档更新",
         )
         self.ok("verify", "T-001")
+
+    def test_decisions_year_archives_are_part_of_the_snapshot(self) -> None:
+        self.add_unit_check()
+        self.add_task()
+        self.ok("plan", "T-001", "--text", "实现减法。")
+        self.ok("start", "T-001")
+        self.write_subtract()
+        archive = self.root / ".harness" / "decisions" / "2025.md"
+        archive.parent.mkdir()
+        archive.write_text("# 2025 decisions\n", encoding="utf-8")
+        rejected = self.must_fail("verify", "T-001")
+        self.assertIn(".harness/decisions/2025.md", rejected.stdout)
+
+    def test_status_and_start_warn_when_a_hot_document_exceeds_budget(self) -> None:
+        self.add_unit_check()
+        design = self.root / ".harness" / "DESIGN.md"
+        design.write_text(design.read_text(encoding="utf-8") + "\n" + "x" * 8001, encoding="utf-8")
+        self.add_task()
+        self.assertIn("WARN: .harness/DESIGN.md", self.ok("status").stdout)
+        self.ok("plan", "T-001", "--text", "实现减法。")
+        started = self.ok("start", "T-001").stdout
+        self.assertIn("WARN: .harness/DESIGN.md", started)
 
     def test_check_contract_is_locked_and_add_only_strengthens(self) -> None:
         self.add_unit_check()
@@ -808,7 +845,7 @@ class VHTestCase(unittest.TestCase):
         self.assertIn("[A1]", self.ok("show", "T-001").stdout)
         self.ok("init")
         migrated = self.state()
-        self.assertEqual(migrated["schema"], 2)
+        self.assertEqual(migrated["schema"], 3)
         task = migrated["tasks"][0]
         self.assertEqual([item["id"] for item in task["acceptance"]], ["A1", "A2"])
         self.assertEqual([item["text"] for item in task["acceptance"]], ["旧验收一", "旧验收二"])
@@ -860,6 +897,332 @@ class VHTestCase(unittest.TestCase):
         self.assertNotIn("**T-002**", text)
         self.assertIn("**T-003**", text)
         self.assertIn("**T-012**", text)
+
+    def test_task_archive_keeps_hot_state_bounded_and_queryable(self) -> None:
+        self.add_unit_check()
+        self.add_task()
+        state = self.state()
+        base = state["tasks"][0]
+        state["tasks"] = []
+        for index in range(1, 26):
+            task = json.loads(json.dumps(base))
+            task["id"] = f"T-{index:03d}"
+            task["title"] = f"完成项 {index}"
+            task["status"] = "done"
+            task["completed_at"] = f"2026-01-{index:02d}T00:00:00+00:00"
+            task["updated_at"] = task["completed_at"]
+            for item in task["acceptance"]:
+                item["status"] = "satisfied"
+            state["tasks"].append(task)
+        state["next_id"] = 26
+        state["active_id"] = None
+        (self.root / ".harness" / "state.json").write_text(
+            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        preview = self.ok("gc").stdout
+        self.assertIn("5 个终态任务", preview)
+        self.assertEqual(len(self.state()["tasks"]), 25)
+
+        applied = self.ok("gc", "--apply").stdout
+        self.assertIn("归档终态任务：5", applied)
+        hot = self.state()
+        self.assertEqual(len(hot["tasks"]), 20)
+        self.assertNotIn("T-001", {task["id"] for task in hot["tasks"]})
+        self.assertIn("T-025", {task["id"] for task in hot["tasks"]})
+        archived = self.root / ".harness" / "archive" / "tasks"
+        self.assertEqual(len(list(archived.glob("*.json"))), 5)
+        record = json.loads((archived / "T-001.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["archive_schema"], 1)
+        self.assertEqual(record["task"]["id"], "T-001")
+
+        shown = self.ok("show", "T-001").stdout
+        self.assertIn("归档任务", shown)
+        self.assertIn("完成项 1", shown)
+        listed = self.ok("list", "--all").stdout
+        self.assertIn("T-001", listed)
+        self.assertIn("归档任务", listed)
+        listed_json = json.loads(self.ok("list", "--all", "--json").stdout)
+        archived_json = next(item for item in listed_json if item["id"] == "T-001")
+        self.assertTrue(archived_json["_archive"]["path"].endswith("archive/tasks/T-001.json"))
+        self.assertNotIn("T-001", self.ok("list").stdout)
+
+        stale = self.state()
+        stale["next_id"] = 1
+        (self.root / ".harness" / "state.json").write_text(
+            json.dumps(stale, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        added = self.ok(
+            "add", "依赖归档任务", "--accept", "可以启动", "--allow", "src/**",
+            "--depends", "T-001",
+        ).stdout
+        self.assertIn("T-026", added)
+        self.ok("plan", "T-026", "--text", "验证可以读取归档中的已完成依赖。")
+        self.ok("start", "T-026")
+        self.ok("doctor")
+        archive_path = archived / "T-001.json"
+        original_record = archive_path.read_text(encoding="utf-8")
+        broken = json.loads(original_record)
+        del broken["task"]["title"]
+        archive_path.write_text(json.dumps(broken, ensure_ascii=False, indent=2), encoding="utf-8")
+        broken_doctor = self.must_fail("doctor")
+        self.assertIn("任务归档损坏", broken_doctor.stdout)
+        broken_show = self.must_fail("show", "T-001")
+        self.assertIn("任务归档损坏", broken_show.stderr)
+        self.assertNotIn("Traceback", broken_show.stderr)
+        archive_path.write_text(original_record, encoding="utf-8")
+        bad_gzip = self.root / ".harness" / "archive" / "snapshots" / "T-001.json.gz"
+        bad_gzip.parent.mkdir(parents=True, exist_ok=True)
+        bad_gzip.write_bytes(b"not a gzip")
+        bad_gzip_doctor = self.must_fail("doctor")
+        self.assertIn("压缩归档校验失败", bad_gzip_doctor.stdout)
+
+    def test_protected_terminal_task_uses_hot_slot_until_dependency_closes(self) -> None:
+        self.add_unit_check()
+        self.add_task()
+        state = self.state()
+        base = state["tasks"][0]
+        state["tasks"] = []
+        for index in range(1, 26):
+            task = json.loads(json.dumps(base))
+            task["id"] = f"T-{index:03d}"
+            task["title"] = f"完成项 {index}"
+            task["status"] = "done"
+            task["completed_at"] = f"2026-01-{index:02d}T00:00:00+00:00"
+            task["updated_at"] = task["completed_at"]
+            for item in task["acceptance"]:
+                item["status"] = "satisfied"
+            state["tasks"].append(task)
+        waiting = json.loads(json.dumps(base))
+        waiting.update(
+            id="T-026",
+            title="等待依赖",
+            status="todo",
+            depends_on=["T-001"],
+            plan=None,
+        )
+        state["tasks"].append(waiting)
+        state["next_id"] = 27
+        state["active_id"] = None
+        (self.root / ".harness" / "state.json").write_text(
+            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        self.ok("gc", "--apply")
+        hot_ids = {task["id"] for task in self.state()["tasks"]}
+        self.assertIn("T-001", hot_ids)
+        self.assertNotIn("T-002", hot_ids)
+        archived = self.root / ".harness" / "archive" / "tasks"
+        self.assertEqual(
+            {path.stem for path in archived.glob("*.json")},
+            {"T-002", "T-003", "T-004", "T-005", "T-006"},
+        )
+        self.assertEqual(len(hot_ids), 21)
+        self.assertIn(
+            "T-001",
+            {task["id"] for task in self.state()["tasks"] if task["status"] == "done"},
+        )
+
+        self.ok("plan", "T-026", "--text", "只启动再取消，用来解除归档保护。")
+        self.ok("start", "T-026")
+        self.ok("cancel", "T-026", "--reason", "解除对旧终态任务的依赖。")
+        final_ids = {task["id"] for task in self.state()["tasks"]}
+        self.assertNotIn("T-001", final_ids)
+        self.assertIn("T-026", final_ids)
+        self.assertEqual(len(final_ids), 20)
+
+    def test_history_archive_keeps_recent_events_and_supports_log_all(self) -> None:
+        state = self.state()
+        state["history"] = [
+            {
+                "id": f"h-{index:04d}",
+                "at": "2026-01-01T00:00:00+00:00",
+                "event": "history-test",
+                "task": None,
+                "detail": f"ancient-{index}",
+            }
+            for index in range(250)
+        ]
+        (self.root / ".harness" / "state.json").write_text(
+            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        preview = self.ok("gc").stdout
+        self.assertIn("50 条事件", preview)
+        self.assertEqual(len(self.state()["history"]), 250)
+        self.ok("gc", "--apply")
+        self.assertEqual(len(self.state()["history"]), 200)
+        history_files = list((self.root / ".harness" / "archive" / "history").glob("*.jsonl"))
+        self.assertEqual(len(history_files), 1)
+        archived_text = history_files[0].read_text(encoding="utf-8")
+        self.assertIn("ancient-0", archived_text)
+        self.assertIn("ancient-49", archived_text)
+        self.assertNotIn("ancient-249", archived_text)
+        all_output = self.ok("log", "--all").stdout
+        self.assertIn("ancient-0", all_output)
+        self.assertIn("ancient-249", all_output)
+        recent_output = self.ok("log").stdout
+        self.assertNotIn("ancient-0", recent_output)
+        self.assertIn("ancient-249", recent_output)
+
+    def test_terminal_snapshot_and_old_runs_are_gc_archived_then_purged(self) -> None:
+        self.add_unit_check()
+        self.add_task()
+        self.ok("plan", "T-001", "--text", "实现减法。")
+        self.ok("start", "T-001")
+        self.write_subtract()
+        self.ok("verify", "T-001")
+        self.ok("submit", "T-001", "--summary", "验证通过。")
+        self.ok("review", "T-001", "--pass", "--note", "通过", "--by", "agent")
+
+        harness = self.root / ".harness"
+        self.assertFalse((harness / "snapshots" / "T-001.json").exists())
+        archived_snapshot = harness / "archive" / "snapshots" / "T-001.json.gz"
+        self.assertTrue(archived_snapshot.is_file())
+        self.assertIn("src/app.py", gzip.decompress(archived_snapshot.read_bytes()).decode("utf-8"))
+
+        runs = harness / "runs"
+        for path in runs.iterdir():
+            if path.is_file():
+                path.unlink()
+        for index in range(1, 22):
+            run_id = f"T-001-202601{index:02d}-000000-ab{index:02d}"
+            (runs / f"{run_id}.json").write_text('{"task": "T-001"}\n', encoding="utf-8")
+            (runs / f"{run_id}.log").write_text(f"log {index}\n", encoding="utf-8")
+
+        preview = self.ok("gc").stdout
+        self.assertIn("2 个旧文件将压缩", preview)
+        self.assertEqual(len(list(runs.glob("*.json"))), 21)
+        overlap = self.ok("gc", "--purge-runs-before", "2026-01-02").stdout
+        self.assertIn("运行记录：0 个旧文件将压缩", overlap)
+        self.assertIn("永久清理：2 个运行文件", overlap)
+        self.ok("gc", "--apply")
+        self.assertEqual(len(list(runs.glob("*.json"))), 20)
+        self.assertFalse((runs / "T-001-20260101-000000-ab01.json").exists())
+        archived_runs = harness / "archive" / "runs" / "T-001"
+        old_json = archived_runs / "T-001-20260101-000000-ab01.json.gz"
+        old_log = archived_runs / "T-001-20260101-000000-ab01.log.gz"
+        self.assertEqual(json.loads(gzip.decompress(old_json.read_bytes()))["task"], "T-001")
+        self.assertEqual(gzip.decompress(old_log.read_bytes()), b"log 1\n")
+
+        purge_preview = self.ok("gc", "--purge-runs-before", "2026-01-02").stdout
+        self.assertIn("永久清理：2 个运行文件", purge_preview)
+        self.assertTrue(old_json.exists())
+        self.ok("gc", "--purge-runs-before", "2026-01-02", "--apply")
+        self.assertFalse(old_json.exists())
+        self.assertFalse(old_log.exists())
+        self.assertTrue(archived_snapshot.is_file())
+
+    def test_failed_state_commit_keeps_snapshot_for_review_retry(self) -> None:
+        self.add_unit_check()
+        self.add_task()
+        self.ok("plan", "T-001", "--text", "实现减法。")
+        self.ok("start", "T-001")
+        self.write_subtract()
+        self.ok("verify", "T-001")
+        self.ok("submit", "T-001", "--summary", "验证通过。")
+        harness = self.root / ".harness"
+        (harness / "archive" / "snapshots").mkdir(parents=True, exist_ok=True)
+        os.chmod(harness, 0o555)
+        try:
+            self.must_fail(
+                "review", "T-001", "--pass", "--note", "尝试完成", "--by", "agent"
+            )
+        finally:
+            os.chmod(harness, 0o755)
+        state = self.state()
+        self.assertEqual(state["tasks"][0]["status"], "review")
+        self.assertTrue((harness / "snapshots" / "T-001.json").is_file())
+        self.ok(
+            "review", "T-001", "--request-changes", "--note", "模拟写入失败后重新验证。"
+        )
+        self.ok("verify", "T-001")
+
+    def test_schema2_state_upgrades_to_schema3_history_ids(self) -> None:
+        state = self.state()
+        state["schema"] = 2
+        for entry in state["history"]:
+            entry.pop("id", None)
+        (self.root / ".harness" / "state.json").write_text(
+            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        config_path = self.root / ".harness" / "config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["protocol_version"] = 3
+        config["tool_version"] = "0.3.0"
+        config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+        refused = self.must_fail("add", "旧状态升级", "--accept", "可以启动", "--allow", "src/**")
+        self.assertIn("先运行 `vh init`", refused.stderr)
+        self.assertEqual(self.state()["schema"], 2)
+        self.ok("list")
+        self.ok("init")
+        migrated = self.state()
+        self.assertEqual(migrated["schema"], 3)
+        self.assertTrue(all(entry.get("id") for entry in migrated["history"]))
+        self.assertNotIn("_loaded_old_schema", migrated)
+        self.assertEqual(json.loads(config_path.read_text(encoding="utf-8"))["protocol_version"], 4)
+
+    def test_old_schema_write_guard_runs_before_any_side_effect(self) -> None:
+        self.add_unit_check()
+        self.add_task()
+        self.ok("plan", "T-001", "--text", "实现减法。")
+        state_path = self.root / ".harness" / "state.json"
+        config_path = self.root / ".harness" / "config.json"
+        planned_state = state_path.read_text(encoding="utf-8")
+        current_config = config_path.read_text(encoding="utf-8")
+
+        def make_old() -> None:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state["schema"] = 2
+            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            config["protocol_version"] = 3
+            config["tool_version"] = "0.3.0"
+            config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        def harness_files() -> dict[str, bytes]:
+            base = self.root / ".harness"
+            return {
+                path.relative_to(base).as_posix(): path.read_bytes()
+                for path in base.rglob("*")
+                if path.is_file() and path.name != ".lock"
+            }
+
+        make_old()
+        baseline = harness_files()
+        for command in (
+            ("add", "被拦截", "--accept", "不写入", "--allow", "src/**"),
+            ("plan", "T-001", "--text", "不应改写方案。"),
+            ("start", "T-001"),
+            ("check", "add", "--name", "extra", "true"),
+            ("gc", "--purge-runs-before", "2020-01-01", "--apply"),
+            ("adapters", "install", "claude"),
+        ):
+            result = self.must_fail(*command)
+            self.assertIn("先运行 `vh init`", result.stderr, msg=command)
+            self.assertEqual(harness_files(), baseline, msg=command)
+        self.assertFalse((self.root / "CLAUDE.md").exists())
+
+        state_path.write_text(planned_state, encoding="utf-8")
+        config_path.write_text(current_config, encoding="utf-8")
+        self.ok("start", "T-001")
+        self.write_subtract()
+        (self.root / ".harness" / "runs" / "T-001-20200101-000000-dead.json").write_text("{}", encoding="utf-8")
+        (self.root / ".harness" / "runs" / "T-001-20200101-000000-dead.log").write_text("old", encoding="utf-8")
+        archived = self.root / ".harness" / "archive" / "runs" / "T-001"
+        archived.mkdir(parents=True, exist_ok=True)
+        (archived / "T-001-20191231-000000-old.log.gz").write_bytes(gzip.compress(b"old"))
+        make_old()
+        baseline = harness_files()
+        for command in (
+            ("verify", "T-001"),
+            ("check", "add", "--name", "extra", "true"),
+            ("gc", "--purge-runs-before", "2020-01-01", "--apply"),
+        ):
+            result = self.must_fail(*command)
+            self.assertIn("先运行 `vh init`", result.stderr, msg=command)
+            self.assertEqual(harness_files(), baseline, msg=command)
+        self.assertTrue((self.root / ".harness" / "snapshots" / "T-001.json").is_file())
 
     def test_git_repository_snapshot(self) -> None:
         other = tempfile.TemporaryDirectory()
