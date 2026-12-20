@@ -1,0 +1,254 @@
+{
+  "schema": 2,
+  "next_id": 3,
+  "active_id": null,
+  "tasks": [
+    {
+      "id": "T-001",
+      "title": "按关键词搜索笔记",
+      "description": "",
+      "priority": "P1",
+      "risk": "normal",
+      "status": "done",
+      "acceptance": [
+        {
+          "id": "A1",
+          "text": "search_notes 匹配标题或正文，且大小写不敏感",
+          "manual": false,
+          "status": "satisfied",
+          "confirmed_by": "legacy",
+          "confirmed_at": null,
+          "confirm_note": null,
+          "evidence_digest": null
+        },
+        {
+          "id": "A2",
+          "text": "空查询返回所有笔记，无命中返回空列表",
+          "manual": false,
+          "status": "satisfied",
+          "confirmed_by": "legacy",
+          "confirmed_at": null,
+          "confirm_note": null,
+          "evidence_digest": null
+        },
+        {
+          "id": "A3",
+          "text": "不修改传入列表或笔记内容",
+          "manual": false,
+          "status": "satisfied",
+          "confirmed_by": "legacy",
+          "confirmed_at": null,
+          "confirm_note": null,
+          "evidence_digest": null
+        },
+        {
+          "id": "A4",
+          "text": "新增的 unittest 全部通过",
+          "manual": false,
+          "status": "satisfied",
+          "confirmed_by": "legacy",
+          "confirmed_at": null,
+          "confirm_note": null,
+          "evidence_digest": null
+        }
+      ],
+      "allowed_paths": [
+        "notes.py",
+        "tests/test_notes.py",
+        "README.md"
+      ],
+      "depends_on": [],
+      "plan": "目标：新增 search_notes(notes, query) 关键词搜索。\n\n非目标：不引入索引、不改 add_note/list_notes 的行为、不增加持久化。\n\n实现：\n- 在 notes.py 新增纯函数 search_notes(notes, query)。\n- query 去首尾空白并转小写；空查询返回 list(notes)。\n- 对每条笔记检查 query 是否出现在 title.lower() 或 body.lower()，按原顺序返回命中列表。\n- 不修改传入列表和 Note 对象。\n- 在 README.md 增加搜索用法；在 tests/test_notes.py 增加标题命中、正文命中、大小写、空查询、无命中用例。\n\n改动文件：notes.py、tests/test_notes.py、README.md（都在 allowed paths）。\n\n风险与回滚：纯内存线性搜索，低风险；若不满足可直接 git revert 本次提交。\n验证：vh check 的 test = python3 -m unittest discover -s tests -q；确认 Ran 测试数从 3 增加到 8 且全过。",
+      "summary": "新增 search_notes：匹配标题或正文、忽略大小写、空查询返回副本、无命中返回空列表；补 5 个单测（总数 8）并更新 README。vh verify PASS，日志 .harness/runs/T-001-20261220-181202-dd39.log。",
+      "created_at": "2026-12-20T18:11:52+08:00",
+      "updated_at": "2026-12-20T18:12:50+08:00",
+      "started_at": "2026-12-20T18:11:54+08:00",
+      "submitted_at": "2026-12-20T18:12:07+08:00",
+      "completed_at": "2026-12-20T18:12:50+08:00",
+      "last_verify": {
+        "run_id": "T-001-20261220-181202-dd39",
+        "ok": true,
+        "at": "2026-12-20T18:12:02+08:00",
+        "tree_digest": "7793ca62bd012e8d5c605dc21e3569c9021c2e2f2e2d8a47a2ca9b21a9652764",
+        "changed_files": [
+          "README.md",
+          "notes.py",
+          "tests/test_notes.py"
+        ],
+        "checks": [
+          {
+            "name": "test",
+            "returncode": 0
+          }
+        ]
+      },
+      "reviews": [
+        {
+          "at": "2026-12-20T18:12:50+08:00",
+          "result": "pass",
+          "by": "subagent",
+          "note": "只读独立复核 PASS：已核对 DESIGN/RUNBOOK/TASKS、完整 diff 与验证日志；改动仅 notes.py、tests/test_notes.py、README.md，均在允许范围。search_notes 对标题或正文做大小写不敏感子串匹配，空白查询返回 list(notes) 副本，无命中返回 []，不修改入参。实际运行测试命令 Ran 8 tests，OK。未发现阻塞性缺陷；非阻塞项：README.md:21 仍使用旧 unittest 命令，另建后续任务修正。"
+        }
+      ],
+      "attempts": 1,
+      "amendments": [],
+      "submitted_digest": null,
+      "reviewed_digest": null
+    },
+    {
+      "id": "T-002",
+      "title": "修正示例 README 的测试命令",
+      "description": "",
+      "priority": "P2",
+      "risk": "low",
+      "status": "done",
+      "acceptance": [
+        {
+          "id": "A1",
+          "text": "README 的运行测试命令与 RUNBOOK 一致，为 python3 -m unittest discover -s tests -q",
+          "manual": false,
+          "status": "satisfied",
+          "confirmed_by": "legacy",
+          "confirmed_at": null,
+          "confirm_note": null,
+          "evidence_digest": null
+        },
+        {
+          "id": "A2",
+          "text": "运行该命令实际执行 8 个测试",
+          "manual": false,
+          "status": "satisfied",
+          "confirmed_by": "legacy",
+          "confirmed_at": null,
+          "confirm_note": null,
+          "evidence_digest": null
+        }
+      ],
+      "allowed_paths": [
+        "README.md"
+      ],
+      "depends_on": [],
+      "plan": "只改 README.md：把“运行测试”命令从会发现 0 个测试的 python3 -m unittest -q 改为 python3 -m unittest discover -s tests -q，与 RUNBOOK 和 vh check 一致。低风险；运行 vh verify 确认测试仍为 8 个。",
+      "summary": "README 的运行测试命令改为 python3 -m unittest discover -s tests -q，与 RUNBOOK 和固定检查一致；验证真实运行 8 个测试通过。",
+      "created_at": "2026-12-20T18:12:50+08:00",
+      "updated_at": "2026-12-20T18:12:58+08:00",
+      "started_at": "2026-12-20T18:12:54+08:00",
+      "submitted_at": "2026-12-20T18:12:58+08:00",
+      "completed_at": "2026-12-20T18:12:58+08:00",
+      "last_verify": {
+        "run_id": "T-002-20261220-181257-b4b5",
+        "ok": true,
+        "at": "2026-12-20T18:12:57+08:00",
+        "tree_digest": "99a43477dfa86c1b559427de5435dc2008ca7f1950a81b000788dda228834920",
+        "changed_files": [
+          "README.md"
+        ],
+        "checks": [
+          {
+            "name": "test",
+            "returncode": 0
+          }
+        ]
+      },
+      "reviews": [
+        {
+          "at": "2026-12-20T18:12:58+08:00",
+          "result": "pass",
+          "by": "agent",
+          "note": "复核 diff：仅 README.md 一行测试命令更新，与 RUNBOOK 和 vh check 一致；8 个 unittest 实际通过，范围合规。"
+        }
+      ],
+      "attempts": 1,
+      "amendments": [],
+      "submitted_digest": null,
+      "reviewed_digest": null
+    }
+  ],
+  "history": [
+    {
+      "at": "2026-12-20T18:10:02+08:00",
+      "event": "init",
+      "task": null,
+      "detail": "initialized Vibe Notes Demo"
+    },
+    {
+      "at": "2026-12-20T18:11:52+08:00",
+      "event": "check_added",
+      "task": null,
+      "detail": "test: python3 -m unittest discover -s tests -q"
+    },
+    {
+      "at": "2026-12-20T18:11:52+08:00",
+      "event": "task_added",
+      "task": "T-001",
+      "detail": "按关键词搜索笔记"
+    },
+    {
+      "at": "2026-12-20T18:11:54+08:00",
+      "event": "planned",
+      "task": "T-001",
+      "detail": "目标：新增 search_notes(notes, query) 关键词搜索。 非目标：不引入索引、不改 add_note/list_notes 的行为、不增加持久化。 实现： - 在 notes.py 新增纯函数 search_notes(notes, query)。 - query 去首尾空白并转小写；空查询返回 list(notes)。 - 对每条笔记检查 query 是否出现在 titl…"
+    },
+    {
+      "at": "2026-12-20T18:11:54+08:00",
+      "event": "started",
+      "task": "T-001",
+      "detail": "5 file baseline"
+    },
+    {
+      "at": "2026-12-20T18:12:02+08:00",
+      "event": "verify_pass",
+      "task": "T-001",
+      "detail": "T-001-20261220-181202-dd39"
+    },
+    {
+      "at": "2026-12-20T18:12:07+08:00",
+      "event": "submitted",
+      "task": "T-001",
+      "detail": "新增 search_notes：匹配标题或正文、忽略大小写、空查询返回副本、无命中返回空列表；补 5 个单测（总数 8）并更新 README。vh verify PASS，日志 .harness/runs/T-001-20261220-181202-dd39.log。"
+    },
+    {
+      "at": "2026-12-20T18:12:50+08:00",
+      "event": "review_pass",
+      "task": "T-001",
+      "detail": "只读独立复核 PASS：已核对 DESIGN/RUNBOOK/TASKS、完整 diff 与验证日志；改动仅 notes.py、tests/test_notes.py、README.md，均在允许范围。search_notes 对标题或正文做大小写不敏感子串匹配，空白查询返回 list(notes) 副本，无命中返回 []，不修改入参。实际运行测试命令 Ran 8 tests，OK。未发现阻塞性缺陷；非阻塞项：README.md:21 仍使用旧 unittest 命令，另建后续任务修正。"
+    },
+    {
+      "at": "2026-12-20T18:12:50+08:00",
+      "event": "task_added",
+      "task": "T-002",
+      "detail": "修正示例 README 的测试命令"
+    },
+    {
+      "at": "2026-12-20T18:12:54+08:00",
+      "event": "planned",
+      "task": "T-002",
+      "detail": "只改 README.md：把“运行测试”命令从会发现 0 个测试的 python3 -m unittest -q 改为 python3 -m unittest discover -s tests -q，与 RUNBOOK 和 vh check 一致。低风险；运行 vh verify 确认测试仍为 8 个。"
+    },
+    {
+      "at": "2026-12-20T18:12:54+08:00",
+      "event": "started",
+      "task": "T-002",
+      "detail": "5 file baseline"
+    },
+    {
+      "at": "2026-12-20T18:12:57+08:00",
+      "event": "verify_pass",
+      "task": "T-002",
+      "detail": "T-002-20261220-181257-b4b5"
+    },
+    {
+      "at": "2026-12-20T18:12:58+08:00",
+      "event": "submitted",
+      "task": "T-002",
+      "detail": "README 的运行测试命令改为 python3 -m unittest discover -s tests -q，与 RUNBOOK 和固定检查一致；验证真实运行 8 个测试通过。"
+    },
+    {
+      "at": "2026-12-20T18:12:58+08:00",
+      "event": "review_pass",
+      "task": "T-002",
+      "detail": "复核 diff：仅 README.md 一行测试命令更新，与 RUNBOOK 和 vh check 一致；8 个 unittest 实际通过，范围合规。"
+    }
+  ],
+  "updated_at": "2026-12-21T00:06:52+08:00"
+}

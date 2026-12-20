@@ -1,0 +1,10 @@
+# Python
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# Local and editor files
+.DS_Store
+*.tmp

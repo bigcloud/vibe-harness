@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "tool": "vibe-harness",
+  "tool_version": "0.3.0",
+  "project": "Vibe Notes Demo",
+  "created_at": "2026-12-20T18:10:02+08:00",
+  "checks": [
+    {
+      "name": "test",
+      "command": "python3 -m unittest discover -s tests -q",
+      "timeout_seconds": 900
+    }
+  ],
+  "protocol_version": 3
+}

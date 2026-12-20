@@ -1,0 +1,4 @@
+runs/
+snapshots/
+*.tmp
+.lock
